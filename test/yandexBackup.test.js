@@ -15,9 +15,9 @@ test('daily backup uses 03:00 Moscow time and does not duplicate successful days
 
 test('connecting an account starts the first automatic backup without any real network',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'kontorka-yadisk-schedule-'));const db=new DatabaseSync(join(dir,'sign.sqlite'));db.exec('CREATE TABLE users(id TEXT);CREATE TABLE account_assets(id TEXT);CREATE TABLE billing_orders(id TEXT);CREATE TABLE billing_wallets(id TEXT);CREATE TABLE yookassa_settings(id TEXT)');writeFileSync(join(dir,'account-secret'),Buffer.alloc(32,1));writeFileSync(join(dir,'payment-settings-key'),Buffer.alloc(32,2));let uploads=0;
- const fetcher=async(input,options={})=>{const url=new URL(input);if(url.hostname==='cloud-api.yandex.net')return Response.json(url.pathname.endsWith('/resources/upload')?{href:'https://uploader.disk.yandex.net/upload'}:{type:'dir',resource_id:'shared-id'});if(url.hostname==='uploader.disk.yandex.net'){assert.equal(options.method,'PUT');uploads++;return new Response(null,{status:201})}throw Error('Unexpected test request')};
+ const fetcher=async(input,options={})=>{const url=new URL(input);if(url.hostname==='cloud-api.yandex.net'){assert.notEqual(url.pathname,'/v1/disk/public/resources');if(url.pathname.endsWith('/resources/upload'))return Response.json({href:'https://uploader.disk.yandex.net/upload'});assert.equal(url.searchParams.get('path'),'disk:/DB/kontorka');return Response.json({type:'dir',resource_id:'shared-id'})}if(url.hostname==='uploader.disk.yandex.net'){assert.equal(options.method,'PUT');uploads++;return new Response(null,{status:201})}throw Error('Unexpected test request')};
  const app=express();app.use(express.json());const service=setupYandexBackup(app,{db,dataDir:dir,fetcher,auth:(_req,_res,next)=>next()});const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const root=`http://127.0.0.1:${server.address().port}/api/admin/backups`;
- try{const response=await fetch(root+'/settings',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({folder:'disk:/kontorka',token:'test-token-12345'})});assert.equal(response.status,200);for(let i=0;i<40&&!uploads;i++)await new Promise(r=>setTimeout(r,25));assert.equal(uploads,1);const status=await(await fetch(root+'/settings')).json();assert.ok(status.lastSuccess)}finally{service.close();server.closeAllConnections();await new Promise(r=>server.close(r));db.close();rmSync(dir,{recursive:true,force:true})}
+ try{const response=await fetch(root+'/settings',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({folder:'disk:/DB/kontorka',token:'test-token-12345'})});assert.equal(response.status,200);for(let i=0;i<40&&!uploads;i++)await new Promise(r=>setTimeout(r,25));assert.equal(uploads,1);const status=await(await fetch(root+'/settings')).json();assert.equal(status.folder,'disk:/DB/kontorka');assert.ok(status.lastSuccess)}finally{service.close();server.closeAllConnections();await new Promise(r=>server.close(r));db.close();rmSync(dir,{recursive:true,force:true})}
 });
 
 test('encrypted backups restore isolated SQLite data, preserve a safety copy and revoke sessions',async()=>{
@@ -29,7 +29,7 @@ test('encrypted backups restore isolated SQLite data, preserve a safety copy and
   if(url.pathname.endsWith('/resources/upload'))return Response.json({href:'https://uploader.disk.yandex.net/upload?name='+encodeURIComponent(url.searchParams.get('path').split('/').at(-1))});
   if(url.pathname.endsWith('/resources/download'))return Response.json({href:'https://downloader.disk.yandex.ru/download?name='+encodeURIComponent(url.searchParams.get('path').split('/').at(-1))});
   if(url.pathname.endsWith('/resources')&&url.searchParams.has('limit'))return Response.json({_embedded:{items:[...files].map(([name,data])=>({name,type:'file',modified:'2026-11-28T00:00:00Z',size:data.length})),total:files.size}});
-  if(url.pathname.endsWith('/resources'))return Response.json({type:'dir',resource_id:mismatch?'wrong-id':'shared-id'});
+  if(url.pathname.endsWith('/resources'))return Response.json({type:url.searchParams.get('path')==='disk:/wrong'?'file':'dir',resource_id:mismatch?'wrong-id':'shared-id'});
  }
  if(url.hostname==='uploader.disk.yandex.net'){files.set(url.searchParams.get('name'),Buffer.from(options.body));return new Response(null,{status:201})}
  if(url.hostname==='downloader.disk.yandex.ru')return new Response(files.get(url.searchParams.get('name')),{status:200});
@@ -44,7 +44,8 @@ test('encrypted backups restore isolated SQLite data, preserve a safety copy and
   const recoveryKey=Buffer.alloc(32,3).toString('base64');assert.equal((await request('/recovery-key','PUT',{key:recoveryKey})).status,200);assert.equal((await(await request('/recovery-key')).json()).key,recoveryKey);
   mismatch=true;assert.equal((await request('/settings','PUT',{folder:'disk:/wrong',token:'test-token-12345'})).status,400);mismatch=false;
   assert.equal((await request('/settings','PUT',{folder:'disk:/../other',token:'test-token-12345'})).status,400);
-  assert.equal((await request('/settings','PUT',{folder:'disk:/kontorka',token:'test-token-12345'})).status,200);assert.ok(authSeen);
+  assert.equal((await request('/settings','PUT',{folder:'disk:/DB/kontorka',token:'test-token-12345'})).status,200);assert.ok(authSeen);
+  mismatch=true;assert.equal((await request('','POST',{})).status,503);assert.equal((await request('')).status,503);assert.equal((await request('/settings','PUT',{folder:'disk:/DB/kontorka',token:'test-token-12345'})).status,400);mismatch=false;
   assert.equal((await request('/recovery-key','PUT',{key:Buffer.alloc(32,9).toString('base64')})).status,400);
   const config=readFileSync(join(dir,'yandex-backup-config'));assert.equal(config.includes(Buffer.from('test-token-12345')),false);
   const made=await request('','POST',{});assert.equal(made.status,200);const {name}=await made.json();const ciphertext=files.get(name);assert.ok(ciphertext);assert.equal(ciphertext.includes(Buffer.from('before')),false);assert.equal(ciphertext.includes(Buffer.from('SQLite format 3')),false);
