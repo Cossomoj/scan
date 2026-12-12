@@ -59,9 +59,9 @@ jobs:
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
-          printf '%s\n' '92.63.101.127 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJSjbus66za62kqD8VU1oiRPMGP+5/0TEmIz0sov/232' > ~/.ssh/known_hosts
+          printf '%s\n' '95.181.212.53 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGaDAUfFSVIFpdGlLzfDGXNldSq0Jb8Uf7ljfACB23L1' > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
-          git archive --format=tar.gz HEAD | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@92.63.101.127
+          git archive --format=tar.gz HEAD | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@95.181.212.53
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
