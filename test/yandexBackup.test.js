@@ -23,7 +23,7 @@ test('connecting an account starts the first automatic backup without any real n
 test('encrypted backups restore isolated SQLite data, preserve a safety copy and revoke sessions',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'kontorka-yadisk-test-'));const path=join(dir,'sign.sqlite');let db=new DatabaseSync(path);db.exec("PRAGMA journal_mode=WAL; CREATE TABLE users(id TEXT);INSERT INTO users VALUES('before');CREATE TABLE account_assets(id TEXT);CREATE TABLE billing_orders(id TEXT);CREATE TABLE billing_wallets(id TEXT);CREATE TABLE yookassa_settings(id TEXT);CREATE TABLE admin_sessions_v2(id TEXT);INSERT INTO admin_sessions_v2 VALUES('old-session');CREATE TABLE account_sessions(id TEXT);INSERT INTO account_sessions VALUES('old-user-session')");
  writeFileSync(join(dir,'account-secret'),Buffer.alloc(32,1));writeFileSync(join(dir,'payment-settings-key'),Buffer.alloc(32,2));
- const files=new Map();let mismatch=false,authSeen=false,restarts=0;const fetcher=async(input,options={})=>{const url=new URL(input);if(url.hostname==='cloud-api.yandex.net'){
+ const files=new Map();let mismatch=false,authSeen=false,restarts=0,redirectMode='valid';const fetcher=async(input,options={})=>{const url=new URL(input);if(url.hostname==='cloud-api.yandex.net'){
   assert.equal(options.headers.Authorization,'OAuth test-token-12345');authSeen=true;
   if(url.pathname.endsWith('/public/resources'))return Response.json({type:'dir',resource_id:'shared-id'});
   if(url.pathname.endsWith('/resources/upload'))return Response.json({href:'https://uploader.disk.yandex.net/upload?name='+encodeURIComponent(url.searchParams.get('path').split('/').at(-1))});
@@ -32,7 +32,12 @@ test('encrypted backups restore isolated SQLite data, preserve a safety copy and
   if(url.pathname.endsWith('/resources'))return Response.json({type:url.searchParams.get('path')==='disk:/wrong'?'file':'dir',resource_id:mismatch?'wrong-id':'shared-id'});
  }
  if(url.hostname==='uploader.disk.yandex.net'){files.set(url.searchParams.get('name'),Buffer.from(options.body));return new Response(null,{status:201})}
- if(url.hostname==='downloader.disk.yandex.ru')return new Response(files.get(url.searchParams.get('name')),{status:200});
+ if(url.hostname==='downloader.disk.yandex.ru'){
+  assert.equal(options.redirect,'manual');assert.equal(options.headers,undefined);
+  const targets={valid:'https://mds.storage.yandex.net/download?name='+encodeURIComponent(url.searchParams.get('name')),external:'https://attacker.example/file?secret=private',http:'http://mds.storage.yandex.net/file',port:'https://mds.storage.yandex.net:444/file',credentials:'https://user@mds.storage.yandex.net/file',loop:url.href};
+  return new Response(null,{status:302,headers:{location:targets[redirectMode]}});
+ }
+ if(url.hostname==='mds.storage.yandex.net'){assert.equal(options.redirect,'manual');assert.equal(options.headers,undefined);return new Response(files.get(url.searchParams.get('name')),{status:200})}
  throw Error('Unexpected test request');};
  const app=express();app.use(express.json());const service=setupYandexBackup(app,{db,dataDir:dir,fetcher,schedule:false,auth:(req,res,next)=>req.get('x-admin')==='yes'?next():res.sendStatus(401),restart:()=>{restarts++}});const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const base=`http://127.0.0.1:${server.address().port}/api/admin/backups`;
  const request=(suffix,method='GET',body,admin=true)=>fetch(base+suffix,{method,headers:{...(admin?{'x-admin':'yes'}:{}),...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
@@ -51,6 +56,7 @@ test('encrypted backups restore isolated SQLite data, preserve a safety copy and
   const made=await request('','POST',{});assert.equal(made.status,200);const {name}=await made.json();const ciphertext=files.get(name);assert.ok(ciphertext);assert.equal(ciphertext.includes(Buffer.from('before')),false);assert.equal(ciphertext.includes(Buffer.from('SQLite format 3')),false);
   const list=await(await request('')).json();assert.equal(list.items[0].name,name);
   db.exec("INSERT INTO users VALUES('after')");assert.equal((await request('/restore','POST',{name,confirm:'no'})).status,400);
+  for(const mode of ['external','http','port','credentials','loop']){redirectMode=mode;const blocked=await request('/restore','POST',{name,confirm:'ВОССТАНОВИТЬ'});assert.equal(blocked.status,400);assert.equal((await blocked.text()).includes('secret=private'),false);assert.equal(existsSync(join(dir,'yandex-restore.pending')),false)}redirectMode='valid';
   const bad=Buffer.from(ciphertext);bad[bad.length-1]^=1;files.set(name,bad);assert.equal((await request('/restore','POST',{name,confirm:'ВОССТАНОВИТЬ'})).status,400);assert.equal(db.prepare('SELECT COUNT(*) n FROM users').get().n,2);assert.equal(existsSync(join(dir,'yandex-restore.pending')),false);
   files.set(name,ciphertext);assert.equal((await request('/restore','POST',{name,confirm:'ВОССТАНОВИТЬ'})).status,200);assert.equal(db.prepare('SELECT COUNT(*) n FROM users').get().n,2);assert.ok(existsSync(join(dir,'yandex-restore.pending')));
   await new Promise(r=>setTimeout(r,350));assert.equal(restarts,1);db.close();db=null;
@@ -59,3 +65,4 @@ test('encrypted backups restore isolated SQLite data, preserve a safety copy and
   const safetyDir=readdirSync(dir).find(x=>x.startsWith('yandex-before-restore-'));assert.deepEqual(readFileSync(join(dir,safetyDir,'account-secret')),Buffer.alloc(32,7));assert.deepEqual(readFileSync(join(dir,safetyDir,'payment-settings-key')),Buffer.alloc(32,8));const safety=new DatabaseSync(join(dir,safetyDir,'sign.sqlite'),{readOnly:true});try{assert.equal(safety.prepare('SELECT COUNT(*) n FROM users').get().n,3)}finally{safety.close()}
  }finally{service.close();server.closeAllConnections();await new Promise(r=>server.close(r));db?.close();rmSync(dir,{recursive:true,force:true})}
 });
+
