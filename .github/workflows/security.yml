@@ -85,7 +85,8 @@ jobs:
           persist-credentials: false
       - name: Download vulnerability database without mounting project files
         run: |
-          docker run --rm -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image \
+          install -d -m 700 "$RUNNER_TEMP/trivy"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image \
             --cache-dir /cache --disable-telemetry --skip-version-check --download-db-only
       - name: Check lock files or a local release image offline
         run: |
@@ -104,7 +105,7 @@ jobs:
             target=(--input /input)
           fi
           report="$RUNNER_TEMP/trivy.json"
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+          docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --security-opt no-new-privileges \
             -v "$input:/input:ro" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" "$scan" \
             --cache-dir /cache --offline-scan --skip-db-update --skip-java-db-update \
             --disable-telemetry --skip-version-check --scanners vuln,secret --severity HIGH,CRITICAL \
@@ -116,7 +117,7 @@ jobs:
           if jq -e 'any(.Results[]?; (.Vulnerabilities|length) + (.Secrets|length) > 0)' "$report" >/dev/null; then
             echo "::warning::Review high or critical Trivy findings."
           fi
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+          docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --security-opt no-new-privileges \
             -v "$input:/input:ro" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" "$scan" \
             --cache-dir /cache --offline-scan --skip-db-update --skip-java-db-update \
             --disable-telemetry --skip-version-check --format cyclonedx "${target[@]}" \
