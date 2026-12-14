@@ -11,7 +11,7 @@ export function setupPaymentSettings(db,dataDir){
  db.exec("CREATE TABLE IF NOT EXISTS yookassa_settings (id INTEGER PRIMARY KEY CHECK(id=1), shop_id TEXT NOT NULL, secret TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('test','live')))");
  if(!db.prepare('PRAGMA table_info(yookassa_settings)').all().some(column=>column.name==='verified'))db.exec('ALTER TABLE yookassa_settings ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
  const encrypt=value=>{const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv),data=Buffer.concat([cipher.update(value,'utf8'),cipher.final()]);return Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64')};
- const decrypt=value=>{const data=Buffer.from(value,'base64');const cipher=createDecipheriv('aes-256-gcm',key,data.subarray(0,12));cipher.setAuthTag(data.subarray(12,28));return Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8')};
+ const decrypt=value=>{const data=Buffer.from(value,'base64');const cipher=createDecipheriv('aes-256-gcm',key,data.subarray(0,12),{authTagLength:16});cipher.setAuthTag(data.subarray(12,28));return Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8')};
  const get=()=>{const row=db.prepare('SELECT * FROM yookassa_settings WHERE id=1').get();return row?{shopId:row.shop_id,secret:decrypt(row.secret),mode:row.mode,verified:!!row.verified}:null};
  const save=({shopId,secret,mode},verified=false)=>{
   if(typeof shopId!=='string'||!/^\d{3,16}$/.test(shopId))throw Error('Укажите числовой shopId ЮKassa.');

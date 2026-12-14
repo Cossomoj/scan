@@ -88,6 +88,10 @@ jobs:
           install -d -m 700 "$RUNNER_TEMP/trivy"
           docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image \
             --cache-dir /cache --disable-telemetry --skip-version-check --download-db-only
+          if [[ "$TARGET" == converter ]]; then
+            docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image \
+              --cache-dir /cache --disable-telemetry --skip-version-check --download-java-db-only
+          fi
       - name: Check lock files or a local release image offline
         run: |
           set -euo pipefail
