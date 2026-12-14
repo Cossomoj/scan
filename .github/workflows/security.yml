@@ -1,0 +1,134 @@
+name: Security review
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '35 2 * * 1'
+
+# Independent of deployment. Only a package inventory is retained, no scanner findings or credentials.
+permissions:
+  contents: read
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check Git history with Gitleaks 8.30.1
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/leaks.json"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --log-opts=--all --redact=100 --exit-code=0 --report-format json --report-path - . > "$report"
+          jq -c '.[]? | {RuleID,File,StartLine,Commit}' "$report"
+          if jq -e 'length > 0' "$report" >/dev/null; then
+            echo "::warning::Review potential secrets in Git history. Revoke any active credentials."
+          fi
+
+  sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch pinned Semgrep Community rules
+        run: |
+          set -euo pipefail
+          rules="$RUNNER_TEMP/rules"
+          revision=42b26ef1bb1f6335270e25cc27133deb16edd416
+          git init -q "$rules"
+          git -C "$rules" fetch --no-tags --depth=1 https://github.com/semgrep/semgrep-rules.git "$revision"
+          git -C "$rules" checkout -q --detach "$revision"
+      - name: Check JavaScript and Python with Semgrep CE 1.189.0
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/semgrep.json"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/rules:/rules:ro" \
+            semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+            semgrep scan --metrics=off --disable-version-check --quiet --json --jobs=2 \
+            --config /rules/javascript --config /rules/python src server converter signature-processor > "$report"
+          jq -c '.results[] | {check_id,path,line:.start.line,severity:.extra.severity}' "$report"
+          if jq -e '(.results|length) + (.errors|length) > 0' "$report" >/dev/null; then
+            echo "::warning::Review Semgrep findings or incomplete scans."
+            jq -r '.errors[] | .type | @json' "$report" | sort | uniq -c
+          fi
+
+  dependencies-and-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        target: [dependencies, app, converter, signature-processor]
+    env:
+      TRIVY: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # 0.77.0
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download vulnerability database without mounting project files
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image \
+            --cache-dir /cache --disable-telemetry --skip-version-check --download-db-only
+      - name: Check lock files or a local release image offline
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == dependencies ]]; then
+            input="$GITHUB_WORKSPACE"
+            scan=fs
+            target=(--skip-dirs /input/.git /input)
+          else
+            context="$TARGET"
+            if [[ "$TARGET" == app ]]; then context=.; fi
+            docker build --quiet -t "local-$TARGET:review" "$context"
+            input="$RUNNER_TEMP/image.tar"
+            docker image save --output "$input" "local-$TARGET:review"
+            scan=image
+            target=(--input /input)
+          fi
+          report="$RUNNER_TEMP/trivy.json"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$input:/input:ro" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" "$scan" \
+            --cache-dir /cache --offline-scan --skip-db-update --skip-java-db-update \
+            --disable-telemetry --skip-version-check --scanners vuln,secret --severity HIGH,CRITICAL \
+            --timeout 10m --format json "${target[@]}" > "$report"
+          # Keep code, matched secrets and the full reports off the log.
+          jq -c '.Results[]? | .Target as $target |
+            (.Vulnerabilities[]? | {target:$target,VulnerabilityID,PkgName,InstalledVersion,FixedVersion,Severity}),
+            (.Secrets[]? | {target:$target,RuleID,StartLine,Severity})' "$report"
+          if jq -e 'any(.Results[]?; (.Vulnerabilities|length) + (.Secrets|length) > 0)' "$report" >/dev/null; then
+            echo "::warning::Review high or critical Trivy findings."
+          fi
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$input:/input:ro" -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" "$scan" \
+            --cache-dir /cache --offline-scan --skip-db-update --skip-java-db-update \
+            --disable-telemetry --skip-version-check --format cyclonedx "${target[@]}" \
+            | jq '{bomFormat,specVersion,version,components:[.components[]? | {type,name,version,licenses} | with_entries(select(.value != null))]}' \
+            > "$RUNNER_TEMP/packages-$TARGET.cdx.json"
+          jq -r '[.components[].licenses[]?.license | (.id // .name // "unknown")] | group_by(.)[] | [length,.[0]] | @tsv' \
+            "$RUNNER_TEMP/packages-$TARGET.cdx.json" > "$RUNNER_TEMP/packages-$TARGET.licenses.txt"
+      - name: Keep package and license inventory for seven days
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inventory-${{ matrix.target }}
+          path: ${{ runner.temp }}/packages-${{ matrix.target }}.*
+          retention-days: 7
+          if-no-files-found: error
