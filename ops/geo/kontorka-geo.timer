@@ -1,0 +1,11 @@
+[Unit]
+Description=Check monthly DB-IP Country Lite release daily for Kontorka
+
+[Timer]
+OnCalendar=*-*-* 04:45:00 Europe/Moscow
+RandomizedDelaySec=30min
+Persistent=true
+Unit=kontorka-geo.service
+
+[Install]
+WantedBy=timers.target

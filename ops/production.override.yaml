@@ -23,10 +23,16 @@ services:
     environment:
       EDGE_PROXY: "172.22.0.1"
       CRS_MODE: api
+      GEO_DATABASE: /run/geo-db/country.bin
+      GEO_SETTINGS: /run/geo-settings
+      GEO_STATUS: /run/geo-status
     ports:
       - "172.18.0.1:3182:3080"
     volumes:
       - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+      - /var/lib/kontorka-geo:/run/geo-db:ro
+      - /var/lib/kontorka-waf/settings:/run/geo-settings:ro
+      - /var/lib/kontorka-waf/status:/run/geo-status:rw
     networks:
       internal:
         gw_priority: 100
@@ -50,6 +56,8 @@ services:
       - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
       - /var/lib/kontorka-monitor/public:/run/kontorka-monitor:ro
       - /var/lib/kontorka-monitor/alerts:/run/kontorka-alerts:rw
+      - /var/lib/kontorka-waf/settings:/run/geo-settings:rw
+      - /var/lib/kontorka-waf/status:/run/geo-status:ro
     environment:
       APPSEC_KEY_FILE: /run/secrets/bouncer_key_kontorka
       APPSEC_MODE: selective
@@ -57,6 +65,8 @@ services:
       TRUSTED_PROXY: "10.224.56.2"
       SECURITY_SUMMARY: /run/kontorka-monitor/summary.json
       ALERTS_DIR: /run/kontorka-alerts
+      GEO_SETTINGS: /run/geo-settings
+      GEO_STATUS: /run/geo-status
       CRS_MODE: api
     networks:
       inspection: {}

@@ -1,0 +1,70 @@
+.waf-dashboard{--border:#dce6f3;--muted:#526785;--blue:#0b57d0;--dark:#172c48;color:var(--dark);font-variant-numeric:tabular-nums}
+.waf-dashboard :is(.admin-section,.admin-total){min-width:0;margin:0;padding:clamp(16px,1.8vw,25px);border:1px solid var(--border);border-radius:16px;background:white}
+.waf-dashboard .admin-section h2{margin-bottom:0;font-size:17px}
+.waf-dashboard .admin-section p{color:var(--muted);font-size:13px;margin:9px 0 0;line-height:1.55}
+.waf-stats,.waf-pair{display:grid;gap:16px;margin-top:16px}
+.waf-stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+.waf-stats .admin-total{gap:4px}
+.waf-stats .admin-total strong{font-size:clamp(28px,2.4vw,36px);line-height:1.35;overflow-wrap:anywhere;letter-spacing:-.03em}
+.waf-stats .admin-total:first-child strong{color:var(--blue)}
+.waf-stats .admin-total span{font-size:14px;font-weight:600;color:var(--dark)}
+.waf-stats .admin-total small,.waf-credit{color:var(--muted);font-size:12px}
+.waf-pair{grid-template-columns:minmax(0,1.55fr) minmax(330px,1fr)}
+.waf-line,.waf-place,.waf-country,.waf-key,.waf-actions,.waf-list>div,.waf-status,.waf-metrics,.waf-times{display:flex;align-items:center}
+.waf-line,.waf-list>div,.waf-times{justify-content:space-between}
+.waf-line,.waf-place,.waf-actions{flex-wrap:wrap;gap:10px 14px}
+.waf-key,.waf-place,.waf-times,.waf-country small{font-size:12px;color:var(--muted)}
+.waf-key i,.waf-status:before{content:'';width:8px;height:8px;border-radius:50%;background:#1463d9;margin-right:6px}
+.waf-key i+i{margin-left:15px;background:#d74941}
+.waf-world{display:flex;flex-direction:column}
+.waf-world svg{display:block;width:100%;margin:auto 0;padding:16px 0;overflow:visible}
+.waf-pin{fill:#0b63df;cursor:pointer}
+.waf-pin.restricted{fill:#db4941}
+.waf-pin:focus-visible circle:last-child{stroke:var(--dark);stroke-width:3}
+.waf-place{background:#f4f8ff;padding:11px 14px;border-radius:10px}
+.waf-place b{font-size:14px;flex:1;color:var(--dark)}
+.waf-place strong{color:var(--dark)}
+.waf-countries{margin:12px 0 0}
+.waf-countries summary{font-size:13px;color:var(--blue);font-weight:600;cursor:pointer;padding:5px 0}
+.waf-countries table{width:100%;font-size:13px;border-collapse:collapse;line-height:1.5}
+.waf-countries :is(th,td){text-align:right;padding:8px 0 8px 8px;border-bottom:1px solid #e6ecf5}
+.waf-countries :is(th,td):first-child{padding-left:0;text-align:left;overflow-wrap:anywhere}
+.waf-countries th{font-size:12px;color:var(--muted)}
+.waf-countries button{cursor:pointer;border:none;background:none;color:var(--blue);text-align:left;padding:0}
+.waf-status{padding:5px 10px;background:#ebf9f1;color:#14764c;font-weight:600;font-size:12px;border-radius:30px}
+.waf-status:before{background:currentColor;width:7px;height:7px}
+.waf-status.check{color:#955419;background:#fff3dc}
+.waf-country{gap:12px;border-bottom:1px solid #e9eef6;padding:14px 0}
+.waf-flag{border-radius:4px;width:34px;flex:0 0 34px;height:23px;background:#de372b;color:#ffdf4a;padding:0 3px;line-height:1.2;font-size:12px;box-shadow:inset 0 0 0 1px #0000000c}
+.waf-flag.UA{background:linear-gradient(to bottom,#0757b6 50%,#ffda45 50%)}
+.waf-country small{display:block;margin-top:2px}
+.waf-country button{margin-left:auto;border:none;position:relative;background:transparent;cursor:pointer;width:46px;flex:0 0 46px;height:44px;padding:0;border-radius:9px}
+.waf-country button span{display:block;width:46px;height:26px;border-radius:16px;background:#c4cede}
+.waf-country button span:after{content:'';display:block;width:20px;height:20px;position:absolute;top:12px;left:3px;border-radius:50%;background:white;box-shadow:0 1px 3px #14295744}
+.waf-country button[aria-checked=true] span{background:var(--blue)}
+.waf-country button[aria-checked=true] span:after{left:23px}
+.waf-country button:disabled{opacity:.6;cursor:default}
+.waf-actions{margin-top:16px}
+.waf-actions button,.waf-metrics button{padding:10px 15px;border:none;border-radius:9px;font-weight:600;cursor:pointer;font-size:13px;background:var(--blue);color:white;min-height:42px}
+.waf-actions button:disabled{color:#536e95;background:#eaf1fb;cursor:default}
+.waf-actions button+button{background:white;color:var(--blue)}
+.waf-credit{margin:10px 3px 18px;line-height:1.6}
+.waf-credit a{color:inherit;text-underline-offset:2px}
+.waf-list{margin-top:10px}
+.waf-list>div{border-top:1px solid #e9eef6;padding:8px 0;font-size:13px}
+.waf-metrics{padding:3px;border-radius:10px;background:#f1f5fb}
+.waf-metrics button{background:transparent;color:var(--muted);min-height:34px;padding:6px 12px}
+.waf-metrics button[aria-pressed=true]{color:var(--blue);background:white;box-shadow:0 1px 4px #0e34551a}
+.waf-plot{position:relative;display:flex;margin:25px 6px 0 53px;height:136px}
+.waf-gridline{position:absolute;width:100%;height:1px;background:#e8eef5;pointer-events:none}
+.waf-gridline span{position:absolute;right:calc(100% + 10px);transform:translateY(-50%);white-space:nowrap;color:var(--muted);font-size:11px}
+.waf-plot button{position:relative;flex:1;display:flex;align-items:flex-end;justify-content:center;cursor:pointer;padding:0;border:0;background:transparent;min-width:0}
+.waf-plot button span{display:block;width:65%;max-width:48px;min-height:3px;border-radius:4px 4px 0 0;background:#6c9df1}
+.waf-plot button.waf-focus span{background:var(--blue)}
+.waf-plot:not([data-series=requests]) button span{background:#dc6a5a}
+.waf-plot:not([data-series=requests]) button.waf-focus span{background:#b13025}
+.waf-plot button span.waf-gap{background:repeating-linear-gradient(45deg,#d2dae6 0 3px,#f9fafc 3px 6px);min-height:5px}
+.waf-plot button span.waf-zero{min-height:1px;background:#889bb7}
+.waf-times{margin:8px 6px 0 53px}
+@media(max-width:1120px){.waf-pair{grid-template-columns:minmax(0,1fr)}.waf-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.waf-world svg{max-height:340px}}
+@media(max-width:700px){.waf-stats,.waf-pair{gap:10px;margin-top:12px}.waf-stats .admin-total{padding:13px}.waf-stats .admin-total span{font-size:13px}.waf-stats .admin-total small{font-size:11px}.waf-stats .admin-total strong{font-size:25px}.waf-place b{flex-basis:100%}.waf-place{gap:3px 12px}.waf-metrics{width:100%}.waf-metrics button{padding:5px;flex:1;min-height:40px;font-size:12px}.waf-actions button:first-child{flex:auto}.waf-countries table,.waf-countries th{font-size:11px}.waf-country{gap:8px}.waf-country small{font-size:11px}.waf-country .waf-flag{flex-basis:28px;height:19px}.waf-plot{height:110px}.waf-plot,.waf-times{margin-left:39px}}

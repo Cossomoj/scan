@@ -1,16 +1,21 @@
 import {chmodSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
+import {adminGeo} from './geoPolicy.js';
 
 const integer=n=>Number.isSafeInteger(n)&&n>=0?n:0;
-const counters=['total','blocked','rate','scan','privatePath','observed','unavailable','adminDenied','errors'];
+const counters=['total','blocked','rate','scan','privatePath','observed','unavailable','adminDenied','errors','requests','geoBlocked'];
 const map=data=>Object.fromEntries(Object.entries(data||{}).filter(([k,v])=>/^[a-zA-Z_]{1,40}$/.test(k)&&integer(v)));
 function period(data){
-  return {...Object.fromEntries(counters.map(k=>[k,integer(data?.[k])])),byRoute:map(data?.byRoute),byRule:map(data?.byRule)};
+  const counts=row=>({requests:integer(row.requests),blocked:integer(row.blocked),geoBlocked:integer(row.geoBlocked)});
+  const series=Array.isArray(data?.series)?data.series.slice(0,24).filter(row=>integer(row?.start)).map(row=>({start:row.start,...counts(row)})):[];
+  const countries=Array.isArray(data?.countries)?data.countries.slice(0,14).filter(row=>typeof row?.code==='string'&&/^[A-Z]{2}$/.test(row.code)).map(row=>({code:row.code,...counts(row)})):[];
+  return {...Object.fromEntries(counters.map(k=>[k,integer(data?.[k])])),byRoute:map(data?.byRoute),byRule:map(data?.byRule),series,countries};
 }
 
 export function securityRoutes(app,{auth,summary=process.env.SECURITY_SUMMARY,alerts=process.env.ALERTS_DIR,
-    mode=process.env.CRS_MODE,now=Date.now}){
+    mode=process.env.CRS_MODE,now=Date.now,dir=process.env.GEO_SETTINGS,statusDir=process.env.GEO_STATUS}){
+  const geo=adminGeo(app,{auth,dir,statusDir,now});
   const tokenPath=alerts&&join(alerts,'telegram.json');
   function report(){
     if(!summary)return null;
@@ -19,19 +24,19 @@ export function securityRoutes(app,{auth,summary=process.env.SECURITY_SUMMARY,al
     const source=JSON.parse(readFileSync(summary,'utf8'));
     if(source.version!==1||!integer(source.updatedAt))return null;
     return {
-      updatedAt:source.updatedAt,complete:source.complete===true,coverageStart:integer(source.coverageStart),
+      updatedAt:source.updatedAt,complete:source.complete===true,coverageStart:integer(source.coverageStart),trafficStart:integer(source.trafficStart),
       stale:now()-source.updatedAt>12*60000,day:period(source.day),fiveMinutes:period(source.fiveMinutes),
       alerts:source.alerts.filter(k=>typeof k==='string'&&/^[a-z_]{1,40}$/.test(k)),
       telegram:['ready','disabled','error'].includes(source.telegram)?source.telegram:'error',
       managed:source.telegramSource==='operator'
     };
   }
-  app.get('/api/admin/security',auth,(_req,res)=>{
+  app.get('/api/admin/security',auth,(req,res)=>{
     const data=report();
     const config=tokenPath&&statSync(tokenPath,{throwIfNoEntry:false});
     const pending=config && config.mtimeMs>(data?.updatedAt||0);
     res.set('Cache-Control','no-store').json({
-      data,mode:mode||null,canConfigure:!!tokenPath&&!data?.managed,hasConfig:!!config,
+      data,geo:geo(req),mode:mode||null,canConfigure:!!tokenPath&&!data?.managed,hasConfig:!!config,
       telegram:data?.managed?data.telegram:pending?'pending':config?data?.telegram:'disabled'
     });
   });

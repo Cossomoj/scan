@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -37,6 +38,115 @@ class Monitor(unittest.TestCase):
 
     def summary(self):
         return json.loads((self.root / 'public' / 'summary.json').read_text(encoding='utf-8'))
+
+    def test_existing_database_retains_guard_history_without_inventing_traffic(self):
+        db = sqlite3.connect(self.root / 'counts.sqlite')
+        try:
+            db.executescript('''
+                CREATE TABLE events(source TEXT,ts INTEGER,rule TEXT,route TEXT,blocked INTEGER,hits INTEGER,
+                     PRIMARY KEY(ts,source,rule,route,blocked)) WITHOUT ROWID;
+                CREATE TABLE cursors(source TEXT PRIMARY KEY,cutoff INTEGER,coverage INTEGER);
+                CREATE TABLE monitor(key TEXT PRIMARY KEY,value INTEGER);
+            ''')
+            db.execute("INSERT INTO events VALUES('edge',?,'scan_ban','api',1,21)", (self.now-86400,))
+            db.execute("INSERT INTO cursors VALUES('edge',?,?)", (self.now-300, self.now-86400))
+            db.commit()
+        finally:
+            db.close()
+        traffic = {'event':'edge_traffic','count':3,'country':'CN','geoBlocked':2,'blocked':3}
+        self.entries['edge'] = [
+            log(self.now-301, traffic),  # before the previous cutoff
+            log(self.now-300, traffic),
+            log(self.now-300, traffic),
+            log(self.now-300, {'event':'edge_guard','rule':'geo_block','route':'page','count':4,'status':403}),
+            log(self.now-300, {'event':'edge_guard','rule':'rate','route':'api','count':2}),
+            log(self.now-240, {**traffic,'country':'RU','blocked':0,'geoBlocked':0,'count':19}),
+            log(self.now-1, {'event':'edge_guard','rule':'geo_unavailable','route':'other','status':0}),
+            log(self.now, traffic),
+        ]
+        self.entries['app'] = [log(self.now-10, {'event':'request_guard','rule':'origin','route':'api'})]
+        result = self.run_checks()
+        self.assertEqual(self.run_checks(), result)
+        self.assertEqual(result['trafficStart'], (self.now-300)*1000)
+        self.assertEqual(result['alerts'], ['geo_unavailable'])
+        self.assertIn('geo_unavailable', notify.LABELS)
+        recent = result['fiveMinutes']
+        self.assertEqual(recent['countries'], [
+            {'code':'RU','requests':19,'blocked':0,'geoBlocked':0},
+            {'code':'CN','requests':6,'blocked':6,'geoBlocked':4},
+            {'code':'UA','requests':0,'blocked':0,'geoBlocked':0},
+        ])
+        self.assertEqual(recent['blocked'], 7)
+        self.assertEqual(recent['total'], 8)
+        self.assertEqual(recent['geoBlocked'], 4)
+        self.assertEqual(recent['requests'], 25)
+        self.assertEqual([p['requests'] for p in recent['series']], [6,19,0,0,0])
+        self.assertEqual([p['geoBlocked'] for p in recent['series']], [4,0,0,0,0])
+        self.assertEqual([p['blocked'] for p in recent['series']], [6,0,0,0,1])
+        day = result['day']
+        self.assertEqual(day['blocked'], 28)
+        self.assertEqual(day['series'][0], {'start':(self.now-86400)*1000, 'requests':0,
+                                            'blocked':21,'geoBlocked':0})
+        for stats, length, step in [(day,24,3600), (recent,5,60)]:
+            self.assertEqual(len(stats['series']), length)
+            self.assertEqual([point['start'] for point in stats['series']],
+                             [(self.now-n*step)*1000 for n in range(length,0,-1)])
+            for key in ['requests','blocked','geoBlocked']:
+                self.assertEqual(sum(p[key] for p in stats['series']), stats[key])
+        self.now += 1
+        next_check = self.run_checks()
+        self.assertEqual(next_check['trafficStart'], result['trafficStart'])
+        self.assertEqual(next_check['day']['requests'], 28)
+        self.assertEqual(next_check['day']['blocked'], 7)
+        self.assertEqual(next_check['fiveMinutes']['requests'], 22)
+        self.now += 86400
+        expired = self.run_checks()
+        self.assertEqual(expired['day']['requests'], 0)
+        self.assertEqual(expired['trafficStart'], result['trafficStart'])
+
+    def test_top_countries_rejects_malformed_counts_without_persisting_user_fields(self):
+        traffic = {'event':'edge_traffic','count':1,'country':'UA','geoBlocked':0,'blocked':0}
+        for bad in [
+            {'count':0},{'count':True},{'count':10000001},{'count':'9'},
+            {'country':'uk'},{'country':'USA'},{'country':'ЯА'},{'country':['CN']},
+            {'blocked':-1},{'blocked':2},{'geoBlocked':1},{'geoBlocked':0.0},
+        ]:
+            self.entries['edge'].append(log(self.now-1, {**traffic,**bad}))
+        self.entries['app'].append(log(self.now-1, traffic))
+        empty = self.run_checks()
+        self.assertEqual(empty['day']['requests'], 0)
+        self.assertEqual(empty['trafficStart'], self.now*1000)
+        codes = 'XX RU FR DE CA US NZ JP IT AU PT IN AZ'.split()
+        for index, code in enumerate(codes):
+            self.entries['edge'].append(log(self.now, {**traffic,'country':code,'count':100-index,
+                                                       'email':'private-identity','ip':'192.0.2.1'}))
+        self.entries['edge'].extend([log(self.now, traffic),log(self.now, {**traffic,'country':'CN'})])
+        self.now += 1
+        result = self.run_checks()
+        self.assertEqual(result['day']['requests'], sum(100-i for i in range(len(codes)))+2)
+        self.assertEqual([row['code'] for row in result['day']['countries']], codes[:12]+['CN','UA'])
+        self.assertEqual(result['day']['total'], 0)
+        self.assertEqual(result['alerts'], [])
+        for path in self.root.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'private-identity', path.read_bytes())
+                self.assertNotIn(b'192.0.2.1', path.read_bytes())
+
+    def test_traffic_and_guard_cursors_roll_back_together_on_failed_log_stream(self):
+        traffic = {'event':'edge_traffic','count':2,'country':'XX','geoBlocked':0,'blocked':0}
+        self.entries['edge'] = [log(self.now-n, traffic) for n in range(1,1002)]
+
+        def interrupted(src, *_):
+            yield from self.entries[src]
+            if src == 'edge':
+                raise OSError()
+
+        result = aggregate.aggregate(self.root, [], self.now, interrupted)
+        self.assertEqual(result['day']['requests'], 0)
+        self.assertIn('logs', result['alerts'])
+        fixed = self.run_checks()
+        self.assertEqual(fixed['day']['requests'], 2002)
+        self.assertEqual(fixed['trafficStart'], (self.now-1001)*1000)
 
     def test_multiple_sources_watermark_rollover_same_timestamp_and_redaction(self):
         self.entries['edge'] = [
