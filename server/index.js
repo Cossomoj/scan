@@ -7,6 +7,7 @@ import {validateServerPdf} from './exportDocument.js';
 import {requestGuard} from './requestGuard.js';
 import {setupAccounts} from './account.js';
 import {setupAdmin} from './admin.js';
+import {securityRoutes} from './adminSecurity.js';
 import {setupBilling} from './billing.js';
 import {setupPaymentSettings} from './paymentSettings.js';
 import {setupBillingRoutes} from './billingRoutes.js';
@@ -63,6 +64,7 @@ const schedulePaymentSettingsCheck=()=>verifyExistingPaymentSettings().catch(err
 setImmediate(schedulePaymentSettingsCheck);
 setInterval(schedulePaymentSettingsCheck,300000).unref();
 const admin=setupAdmin(app,db,{billing,paymentSettings});
+securityRoutes(app,{auth:admin.auth});
 setupYandexBackup(app,{db,dataDir,auth:admin.auth,beginMaintenance:()=>{restoring=true}});
 setupBillingRoutes(app,{billing,accounts,paymentSettings});
 setupYooKassa(app,{db,billing,paymentSettings,accounts});

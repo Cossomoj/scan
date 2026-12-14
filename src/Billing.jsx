@@ -16,7 +16,33 @@ function PaymentReturn({user,openAccount}){
  const [message,setMessage]=useState(''),[attempt,setAttempt]=useState(0),[dismissed,setDismissed]=useState(false),[confirmed,setConfirmed]=useState(false);
  const id=new URLSearchParams(window.location.search).get('payment_return');
  const dismiss=()=>{const url=new URL(window.location.href);if(url.searchParams.get('payment_return')===id){url.searchParams.delete('payment_return');window.history.replaceState(null,'',url)}setDismissed(true)};
- useEffect(()=>{if(!id||!/^[0-9a-f-]{36}$/i.test(id)||!user||dismissed)return;let alive=true,timer;let count=0;const check=async()=>{try{const result=await api('orders/'+encodeURIComponent(id));if(!alive)return;if(result.status==='test_paid'||result.status==='paid'){setMessage(result.status==='test_paid'?'Тестовый платёж прошёл. Реальный тариф не изменён.':'Платёж подтверждён.');setConfirmed(true);window.dispatchEvent(new Event('billing-updated'))}else if(result.status==='canceled')setMessage('Платёж отменён.');else if(++count<12)timer=setTimeout(check,1500);else setMessage('Подтверждение ещё обрабатывается. Проверьте статус позже.')}catch{if(alive)setMessage('Не удалось проверить платёж. Попробуйте ещё раз.')}};check();return()=>{alive=false;clearTimeout(timer)}},[id,user,attempt,dismissed]);
+ const owner=user?.email;
+ useEffect(()=>{
+  if(!id||!/^[0-9a-f-]{36}$/i.test(id)||!owner||dismissed||confirmed)return;
+  const controller=new AbortController();
+  const {signal}=controller;
+  let timer,count=0;
+  setMessage('');
+  const check=async()=>{
+   try{
+    const result=await api('orders/'+encodeURIComponent(id),{signal});
+    if(signal.aborted)return;
+    if(result.status==='test_paid'||result.status==='paid'){
+     setMessage(result.status==='test_paid'?'Тестовый платёж прошёл. Реальный тариф не изменён.':'Платёж подтверждён.');
+     setConfirmed(true);
+     window.dispatchEvent(new Event('billing-updated'));
+    }else if(result.status==='canceled')setMessage('Платёж отменён.');
+    else if(result.status==='pending'&&++count<7){
+     // Only poll a confirmed pending state. Transport retries belong to the server.
+     timer=setTimeout(check,1000+Math.floor(Math.random()*Math.min(5000,500*2**count)));
+    }else setMessage('Подтверждение ещё обрабатывается. Проверьте статус позже.');
+   }catch{
+    if(!signal.aborted)setMessage('Не удалось проверить платёж. Попробуйте ещё раз позже.');
+   }
+  };
+  check();
+  return()=>{controller.abort();clearTimeout(timer)};
+ },[id,owner,attempt,dismissed,confirmed]);
  useEffect(()=>{if(!confirmed||dismissed)return;const timer=setTimeout(()=>{const url=new URL(window.location.href);if(url.searchParams.get('payment_return')===id){url.searchParams.delete('payment_return');window.history.replaceState(null,'',url)}setDismissed(true)},2000);return()=>clearTimeout(timer)},[confirmed,dismissed,id]);
  if(dismissed||!id||!/^[0-9a-f-]{36}$/i.test(id))return null;
  return <div className="payment-return" role="status">{!user?<>Войдите, чтобы проверить статус платежа. <button type="button" onClick={openAccount}>Войти</button></>:<>{message||'Проверяем платёж…'} {message&&!confirmed&&<button type="button" onClick={()=>setAttempt(n=>n+1)}>Проверить ещё раз</button>}</>} <button type="button" onClick={dismiss}>Закрыть</button></div>

@@ -61,6 +61,7 @@ test('scheduled backups verify remote bytes before success and reconcile uncerta
    uploads++;
    data=Buffer.from(options.body);
    if(mode==='timeout')throw new Error('test-token-12345 '+url.href);
+   if(mode==='deferred')return new Response(null,{status:503,headers:{'Retry-After':'1800'}});
    return new Response(null,{status:202});
   }
   if(url.hostname==='downloader.disk.yandex.ru'){
@@ -158,6 +159,26 @@ test('scheduled backups verify remote bytes before success and reconcile uncerta
   await service.tick();
   assert.equal(uploads,8);
   assert.equal((await status()).lastSuccess,now);
+
+  // The uploader accepted the bytes but returned a temporary failure.
+  // A restart must not lose Retry-After or send a duplicate PUT.
+  now+=86400000;
+  mode='deferred';
+  const deferredAt=now;
+  await service.tick();
+  assert.equal(uploads,9);
+  const before=checks;
+  await stop();
+  await start();
+  mode='valid';
+  now+=nextTick;
+  await service.tick();
+  assert.equal(checks,before);
+  now+=nextTick;
+  await service.tick();
+  assert.equal(checks,before+1);
+  assert.equal(uploads,9);
+  assert.equal((await status()).lastSuccess,deferredAt);
  } finally {
   await stop();
   db.close();

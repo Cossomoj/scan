@@ -1,0 +1,10 @@
+source: appsec
+name: kontorka-crs
+listen_addr: 0.0.0.0:7423
+path: /
+appsec_configs: [local/kontorka-crs]
+routines: 1
+auth_timeout: 200ms
+body_read_timeout: 500ms
+labels:
+  type: appsec

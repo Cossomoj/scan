@@ -1,7 +1,20 @@
 import {createYooClient,createTestPaymentPayload,createSettlementReceipt,matchesYooPayment,parseYooAmount,safeConfirmationUrl,validYooId} from './yookassa.js';
 import {billingRateLimit,CURRENT_TERMS_VERSION,PLANS} from './billing.js';
 
-export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=process.env.BILLING_ENABLED==='1',clientFor=createYooClient}) {
+function merchantClient() {
+ let cached;
+ return settings=>{
+  if(!cached||cached.shopId!==settings.shopId||cached.mode!==settings.mode||cached.secret!==settings.secret){
+   cached={...settings,client:createYooClient(settings)};
+  }
+  return cached.client;
+ };
+}
+function retryHeader(res,error) {
+ if(error?.retryAfter>0)res.set('Retry-After',String(Math.ceil(error.retryAfter/1000)));
+}
+
+export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=process.env.BILLING_ENABLED==='1',clientFor=merchantClient()}) {
  db.exec(`CREATE TABLE IF NOT EXISTS yookassa_payments (order_id TEXT PRIMARY KEY REFERENCES billing_orders(id) ON DELETE CASCADE, payment_id TEXT NOT NULL UNIQUE, shop_id TEXT NOT NULL)`);
  db.exec(`CREATE TABLE IF NOT EXISTS yookassa_refund_sync (shop_id TEXT PRIMARY KEY, cursor TEXT, last_completed INTEGER, last_error INTEGER)`);
  if(!db.prepare('PRAGMA table_info(yookassa_payments)').all().some(column=>column.name==='receipt_status'))db.exec('ALTER TABLE yookassa_payments ADD COLUMN receipt_status TEXT');
@@ -62,10 +75,11 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
   if(req.body?.termsVersion!==CURRENT_TERMS_VERSION)return res.status(409).json({error:'Условия тарифов обновились. Обновите страницу и выберите тариф ещё раз.'});
   if(typeof req.body.kind!=='string'||!Object.hasOwn(PLANS,req.body.kind))return res.status(400).json({error:'Неизвестный тариф.'});
   const settings=settingsForPayment();if(!settings)return res.status(503).json({error:'Оплата пока не настроена.'});
-  let order;
+  let order,reused=false;
   try{
    const previous=db.prepare("SELECT * FROM billing_orders WHERE user_id=? AND kind=? AND test_mode=? AND status='pending' ORDER BY created DESC LIMIT 1").get(req.user.id,req.body?.kind,settings.mode==='test'?1:0);
    if(previous){
+    reused=true;
     if(Date.now()-previous.created>=23*60*60*1000)return res.status(409).json({error:'Предыдущий платёж ещё проверяется. Обратитесь в поддержку.'});
     order={id:previous.id,userId:previous.user_id,kind:previous.kind,amount:previous.amount,testMode:!!previous.test_mode,receiptMode:previous.receipt_mode};
    }else order=billing.order(req.user.id,req.body?.kind,req.body?.amount,settings.mode==='test');
@@ -85,7 +99,10 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
    if(payment.status!=='pending'||payment.confirmation?.type!=='redirect'||!safeConfirmationUrl(payment.confirmation?.confirmation_url))throw Error('Invalid payment');
    link(stored,payment.id,settings.shopId);res.json({orderId:order.id,confirmationUrl:payment.confirmation.confirmation_url,testMode:settings.mode==='test'});
   }catch(error){
-   if(error.status===400)db.prepare("UPDATE billing_orders SET status='canceled' WHERE id=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM yookassa_payments WHERE order_id=?)").run(order.id,order.id);
+   // A previous attempt may already have reached the provider. Keep its
+   // original order/key until we have an authoritative result.
+   if(error.status===400&&!reused&&!error.uncertain)db.prepare("UPDATE billing_orders SET status='canceled' WHERE id=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM yookassa_payments WHERE order_id=?)").run(order.id,order.id);
+   retryHeader(res,error);
    return res.status(503).json({error:'Не удалось создать платёж. Попробуйте ещё раз.'});
   }
  });
@@ -93,7 +110,14 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
   const order=billing.getOrder(req.params.id,req.user.id);if(!order)return res.sendStatus(404);
   if(order.status==='pending'){
    const saved=db.prepare('SELECT * FROM yookassa_payments WHERE order_id=?').get(order.id),settings=settingsForPayment();
-   if(saved&&settings&&saved.shop_id===settings.shopId)try{reconcile(await fetchPayment(clientFor(settings),saved.payment_id),settings)}catch{}
+   if(saved&&settings&&saved.shop_id===settings.shopId)try{reconcile(await fetchPayment(clientFor(settings),saved.payment_id),settings)}catch(error){
+    // Do not turn an exhausted upstream retry into a "pending" response
+    // that starts another round of polling in the browser.
+    if(findOrder(order.id)?.status==='pending'){
+     retryHeader(res,error);
+     return res.status(503).json({error:'Не удалось проверить платёж. Повторите проверку позже.'});
+    }
+   }
   }
   res.json(billing.getOrder(req.params.id,req.user.id));
  });
@@ -116,7 +140,7 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
     reconcileRefund(refund,settings);
    }
    res.sendStatus(200);
-  }catch{res.sendStatus(503)}
+  }catch(error){retryHeader(res,error);res.sendStatus(503)}
   finally{webhookRequests--}
  });
  let processing=false;

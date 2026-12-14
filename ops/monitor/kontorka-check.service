@@ -4,8 +4,10 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /opt/list-sign-monitor/check.sh
-TimeoutStartSec=45
+ExecStart=/bin/bash /opt/list-sign-monitor/check.sh --notify
+TimeoutStartSec=100
+StateDirectory=kontorka-monitor
+StateDirectoryMode=0700
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=kontorka-check
@@ -13,6 +15,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
+ReadOnlyPaths=-/var/lib/kontorka-monitor/alerts
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

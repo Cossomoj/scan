@@ -1,0 +1,18 @@
+.security-report{font-size:14px;line-height:1.55}
+.security-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px;font-size:13px;color:#496382}
+.security-heading .admin-client-tabs{margin:0}
+.security-totals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:16px}
+.security-totals .admin-total{padding:18px 20px;justify-content:space-between}
+.security-totals .admin-total strong{font-size:30px}
+.security-row{display:grid;align-items:center;grid-template-columns:minmax(115px,1fr) 2fr 60px;gap:16px;margin-top:16px;font-size:13px}
+.security-row b{text-align:right;font-variant-numeric:tabular-nums}
+.security-row progress{accent-color:#0b57d0;height:10px;width:100%;min-width:0}
+.security-report [role=alert]{padding:12px 16px;background:#fff3dc;color:#814409;border-radius:9px;margin:12px 0}
+.security-report .security-meta,.security-report .security-telegram p{margin-top:12px}
+.security-telegram{max-width:none}
+.security-telegram summary{cursor:pointer;color:#0b57d0;font-weight:600;padding:12px 0}
+.security-telegram details{margin-top:12px;border-top:1px solid #e8eef6}
+.security-telegram form{max-width:560px}
+.security-telegram [role=status]{color:#145631}
+@media(max-width:1050px){.security-totals{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){.admin-shell .admin-sidebar nav{flex-wrap:wrap;gap:3px}.admin-shell .admin-sidebar nav button{flex:1;padding:10px 6px;min-height:44px}.security-totals{gap:8px}.security-totals .admin-total{padding:14px}.security-row{gap:8px;grid-template-columns:minmax(110px,1fr) 1fr 44px}.security-report .admin-periods{grid-template-columns:1fr}.security-report .admin-periods>div{grid-template-columns:1fr auto;align-items:center;padding:10px 0 0}}

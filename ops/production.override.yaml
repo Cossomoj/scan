@@ -5,19 +5,71 @@ services:
         ALPINE_MIRROR: yandex
   proxy:
     profiles: ["standalone-proxy"]
-  app:
+  gateway:
+    image: ${COMPOSE_PROJECT_NAME}-app
+    pull_policy: never
+    command: ["node", "server/gateway.js"]
+    restart: unless-stopped
+    read_only: true
+    user: node
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    cpus: 0.45
+    pids_limit: 40
+    logging:
+      driver: local
+      options: {max-size: "5m", max-file: "3"}
+    environment:
+      EDGE_PROXY: "172.22.0.1"
+      CRS_MODE: api
     ports:
-      - "172.18.0.1:3182:3000"
+      - "172.18.0.1:3182:3080"
+    volumes:
+      - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+    networks:
+      internal:
+        gw_priority: 100
+        aliases: [kontorka-edge]
+      backend:
+        ipv4_address: 10.224.56.2
+      inspection: {}
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:http').get('http://kontorka-edge:3080/api/health',{headers:{host:'xn--80ataleboo.xn--p1ai'}},r=>process.exit(r.statusCode===200?0:1))"]
+      interval: 30s
+      start_period: 15s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
+  app:
+    depends_on:
+      gateway:
+        condition: service_started
     volumes:
       - ./server/loginMail.js:/app/server/loginMail.js:ro
       - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+      - /var/lib/kontorka-monitor/public:/run/kontorka-monitor:ro
+      - /var/lib/kontorka-monitor/alerts:/run/kontorka-alerts:rw
     environment:
       APPSEC_KEY_FILE: /run/secrets/bouncer_key_kontorka
       APPSEC_MODE: selective
-      TRUSTED_PROXY: "172.22.0.1"
+      APP_LISTEN_HOST: kontorka-backend
+      TRUSTED_PROXY: "10.224.56.2"
+      SECURITY_SUMMARY: /run/kontorka-monitor/summary.json
+      ALERTS_DIR: /run/kontorka-alerts
+      CRS_MODE: api
     networks:
       inspection: {}
+      backend:
+        aliases: [kontorka-backend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://kontorka-backend:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 networks:
+  backend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.224.56.0/28
   inspection:
     external: true
     name: kontorka-waf_inspection

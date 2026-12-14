@@ -1,3 +1,5 @@
+import {createExternalRequest,ExternalError} from './externalRequest.js';
+
 const PAYMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function parseYooAmount(value) {
@@ -9,22 +11,30 @@ export function parseYooAmount(value) {
 export const validYooId = value => typeof value === 'string' && PAYMENT_ID.test(value);
 export const yooAmount = kopecks => (Math.floor(kopecks / 100) + '.' + String(kopecks % 100).padStart(2, '0'));
 
-export function createYooClient(settings, fetchImpl = fetch) {
+export function createYooClient(settings, fetchImpl = fetch, timing={}) {
   const auth = Buffer.from(settings.shopId + ':' + settings.secret).toString('base64');
+  const request=createExternalRequest({...timing,fetcher:fetchImpl});
+  const active=new Map();
   return async (path, {method = 'GET', body, idempotenceKey} = {}) => {
     const headers = {Authorization: 'Basic ' + auth, Accept: 'application/json'};
     if (body) headers['Content-Type'] = 'application/json';
     if (idempotenceKey) headers['Idempotence-Key'] = idempotenceKey;
-    const response = await fetchImpl('https://api.yookassa.ru/v3' + path, {
-      method, headers, ...(body ? {body: JSON.stringify(body)} : {}), signal: AbortSignal.timeout(20000), redirect: 'error',
-    });
-    if (!response.ok) {
-      const error = Error('ЮKassa не приняла запрос. Проверьте настройки магазина.');
-      error.status = response.status;
-      throw error;
+    const data=body ? JSON.stringify(body) : undefined;
+    const replayPost=method==='POST' && (path==='/payments'||path==='/receipts');
+    if (replayPost && (typeof idempotenceKey!=='string'||!/^[!-~]{1,64}$/.test(idempotenceKey))) {
+      throw Error('Не указан ключ операции ЮKassa.');
     }
-    try { return await response.json(); }
-    catch { throw Error('ЮKassa вернула некорректный ответ.'); }
+    // Share only overlapping work for this same merchant and payload. Never
+    // reuse a completed GET when a fresh webhook arrives.
+    const key=method==='GET' || replayPost ? JSON.stringify([method,path,idempotenceKey,data]) : null;
+    if (key && active.has(key)) return active.get(key);
+    const task=request('https://api.yookassa.ru/v3'+path,{method,headers,body:data},{replayPost})
+      .catch(error=>{
+        if (error instanceof ExternalError) throw error;
+        throw Error('ЮKassa вернула некорректный ответ.');
+      });
+    if (key) active.set(key,task);
+    try {return await task} finally {if (key) active.delete(key)}
   };
 }
 

@@ -1,0 +1,88 @@
+name: kontorka-crs
+
+# Independent volumes and process. The primary WAF still listens on 7422.
+x-crs: &crs
+  image: crowdsecurity/crowdsec@sha256:e89986940647f740f7ffd617e2d46d1a4032538bd1a9b3c24c94efb750093bda
+  mem_limit: 416m
+  cpus: 0.5
+  pids_limit: 96
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options: {max-size: "2m", max-file: "2"}
+  environment:
+    DISABLE_ONLINE_API: "true"
+    CUSTOM_HOSTNAME: kontorka-crs
+    GOMEMLIMIT: 300MiB
+    GOMAXPROCS: "1"
+    APPSEC_RULES: crowdsecurity/crs-4.31
+    NO_HUB_UPGRADE: "true"
+
+x-volumes: &volumes
+  - config:/etc/crowdsec
+  - data:/var/lib/crowdsec/data
+  - ./local.yaml:/etc/crowdsec/config.yaml.local:ro
+  - ./crs-acquisition.yaml:/etc/crowdsec/acquis.d/kontorka-crs.yaml:ro
+  - ./crs-rules.yaml:/etc/crowdsec/appsec-configs/kontorka-crs.yaml:ro
+
+services:
+  crs-engine:
+    <<: *crs
+    container_name: kontorka-crs-engine-1
+    volumes: *volumes
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]
+    user: "1000:1000"
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:size=32m,nosuid,nodev,noexec,mode=1777","/run/crowdsec:size=1m,uid=1000,gid=1000"]
+    networks:
+      inspection:
+        aliases: [kontorka-crs]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z -w 2 127.0.0.1 7423"]
+      interval: 20s
+      timeout: 4s
+      start_period: 35s
+      retries: 3
+  provision:
+    <<: *crs
+    volumes: *volumes
+    secrets: [bouncer_key_kontorka]
+    profiles: [setup]
+    networks: [setup]
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        test -s /run/secrets/bouncer_key_kontorka
+        TEST_MODE=true /bin/bash /docker_start.sh
+        cscli appsec-rules inspect crowdsecurity/crs-4.31 --no-metrics >/dev/null
+        rule=/etc/crowdsec/appsec-rules/crs-4.31.yaml
+        echo "a140865ccd69c14af7ab7be5cf946698fe035f221ed9002b8869c5f689d91b2b  $$rule" | sha256sum -c -
+        # Materialize staged assets for the unprivileged, offline process.
+        for item in /var/lib/crowdsec/data/*; do
+          if [ -L "$$item" ] && [ -e "$$item" ]; then
+            cp -RL "$$item" "$$item.copy"
+            rm "$$item"
+            mv "$$item.copy" "$$item"
+          fi
+        done
+        count=0
+        while read -r asset; do
+          test -s "/var/lib/crowdsec/data/$$asset"
+          count=$$((count+1))
+        done < <(awk '$$1 == "dest_file:" {print $$2}' "$$rule")
+        test "$$count" -eq 46
+        find /etc/crowdsec /var/lib/crowdsec/data -xdev ! -type l ! -name config.yaml.local ! -name kontorka-crs.yaml -exec chown 1000:1000 {} +
+
+secrets:
+  bouncer_key_kontorka:
+    file: ./bouncer_key_kontorka
+volumes:
+  config:
+  data:
+networks:
+  inspection:
+    external: true
+    name: kontorka-waf_inspection
+  setup: {}
