@@ -1,8 +1,10 @@
 import React,{useState} from 'react';
 
+export const downloadDescription='С 14.12.2026 считаем успешные экспорты PDF. Повторные запросы с тем же идентификатором не учитываем. Раньше считали нажатия на кнопку скачивания.';
+
 const metrics={
  users:{label:'Регистрации',description:'Созданные аккаунты, которые сейчас есть в базе, включая архивные.'},
- downloads:{label:'Скачивания',description:'Нажатия на скачивание, учтённые сервисом.'},
+ downloads:{label:'Скачивания',description:downloadDescription},
  payments:{label:'Количество оплат',description:'Количество подтверждённых оплат; тестовые исключены.'},
  paymentAmount:{label:'Оплаты, ₽',description:'Сумма подтверждённых оплат по дням, до вычета возвратов и комиссии.',money:true},
  refundAmount:{label:'Возвраты, ₽',description:'Сумма подтверждённых возвратов по дате их создания в ЮKassa.',money:true},

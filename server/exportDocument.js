@@ -1,44 +1,80 @@
-import {createCanvas} from '@napi-rs/canvas';
-import {PDFDocument,degrees} from 'pdf-lib';
-import {imagePlacement} from '../src/placement.js';
-import {scanFilter} from '../src/editorTransforms.js';
+import {fork} from 'node:child_process';
 
-// The legacy build supports Node's canvas implementation and rotated/cropped PDF viewports.
-const pdfjs=await import('pdfjs-dist/legacy/build/pdf.mjs');
+export const MAX_PDF = 50 * 1024 * 1024;
+export const MAX_METADATA = 4 * 1024 * 1024;
+const MAX_RESULT = 64 * 1024 * 1024;
+const error = () => Error('Не удалось обработать PDF. Проверьте документ и попробуйте ещё раз.');
 
-function elementPng(item,aspect){
- if(item.type==='image'){
-  if(typeof item.image!=='string'||item.image.length>2_000_000||!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(item.image))throw Error('Некорректное изображение подписи.');
-  return Buffer.from(item.image.slice(22),'base64');
- }
- const canvas=createCanvas(1200,Math.max(1,Math.min(5000,Math.round(1200/aspect)))),ctx=canvas.getContext('2d');
- if(item.type==='cover'){ctx.fillStyle=item.color||'#182028';ctx.fillRect(0,0,canvas.width,canvas.height)}
- else if(item.type==='check'){ctx.fillStyle='#168b54';ctx.font='bold '+Math.round(canvas.height*.85)+'px Arial';ctx.textBaseline='middle';ctx.fillText('✓',20,canvas.height/2)}
- else if(item.type==='text'){const value=(item.text||'').trim();if(!value)return null;ctx.fillStyle=item.color||'#1e293b';const size=Math.max(1,Math.round(canvas.height*.62*(item.fontScale??1)));ctx.font=`${item.italic?'italic ':''}${item.bold?'bold ':''}${size}px ${item.fontFamily||'Arial'}, sans-serif`;ctx.textBaseline='middle';ctx.fillText(value,8,canvas.height/2,canvas.width-16)}
- else throw Error('Неизвестный элемент документа.');
- return canvas.toBuffer('image/png');
+function checkResult(result, validateOnly) {
+  if (validateOnly) {
+    if (!Number.isInteger(result) || result < 1 || result > 100) throw error();
+  } else if (!(result instanceof Uint8Array) || result.length > MAX_RESULT ||
+             Buffer.from(result.subarray(0,5)).toString() !== '%PDF-') throw error();
+  return result;
 }
 
-export async function exportServerDocument(original,items,filters={}){
- if(!Array.isArray(items)||items.length>1000||!filters||typeof filters!=='object'||Array.isArray(filters))throw Error('Некорректные параметры документа.');
- const pdf=await PDFDocument.load(original),count=pdf.getPageCount();if(count<1||count>100)throw Error('Поддерживается до 100 страниц.');
- const viewerTask=pdfjs.getDocument({data:new Uint8Array(original),isEvalSupported:false,useSystemFonts:true});
- try{
-  const viewer=await viewerTask.promise;
-  for(const item of items){
-   if(!item||!Number.isInteger(item.page)||item.page<0||item.page>=count||![item.x,item.y,item.width,item.height].every(Number.isFinite)||item.width<=0||item.height<=0||item.width>2||item.height>2||Math.abs(item.x)>2||Math.abs(item.y)>2||!Number.isFinite(item.angle||0)||Math.abs(item.angle||0)>360||typeof(item.text||'')!=='string'||(item.text||'').length>200||!Number.isFinite(item.fontScale??1)||(item.fontScale??1)<.001||(item.fontScale??1)>10)throw Error('Некорректный элемент документа.');
-   const view=(await viewer.getPage(item.page+1)).getViewport({scale:1});const x=item.x*view.width,y=item.y*view.height,w=item.width*view.width,h=item.height*view.height;
-   const origin=view.convertToPdfPoint(x,y+h),right=view.convertToPdfPoint(x+w,y+h),top=view.convertToPdfPoint(x,y),physicalWidth=Math.hypot(right[0]-origin[0],right[1]-origin[1]),physicalHeight=Math.hypot(top[0]-origin[0],top[1]-origin[1]);
-   const png=elementPng(item,physicalWidth/physicalHeight);if(!png)continue;
-   const position=imagePlacement(view.convertToPdfPoint(x+w/2,y+h/2),physicalWidth,physicalHeight,view.rotation,item.angle||0);
-   pdf.getPages()[item.page].drawImage(await pdf.embedPng(png),{x:position.x,y:position.y,width:physicalWidth,height:physicalHeight,rotate:degrees(position.rotation)});
+// The API process never loads a PDF parser. The worker runs each task in a
+// fresh process, so even synchronous decoders can be stopped on timeout.
+export function runPdfJob(job, signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve,reject) => {
+    const child = fork(new URL('./pdfRender.js',import.meta.url),[],{
+      serialization:'advanced',
+      execArgv:['--max-old-space-size=320'],
+      env:{PATH:process.env.PATH, SystemRoot:process.env.SystemRoot, LANG:'C.UTF-8'},
+      stdio:['ignore','ignore','ignore','ipc']
+    });
+    let result, stopped = false;
+    const stop = () => {
+      stopped = true;
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(stop,60000);
+    signal?.addEventListener('abort',stop,{once:true});
+    child.once('error',stop);
+    child.once('message',message => { result = message; });
+    child.once('close',code => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort',stop);
+      if (stopped || code !== 0) return reject(error());
+      try {resolve(checkResult(result,job.validateOnly))} catch {reject(error())}
+    });
+    child.send(job,err => { if (err) stop(); });
+  });
+}
+
+async function submit(original,items,filters,validateOnly,{signal,url=process.env.PDF_WORKER_URL}={}) {
+  if (!(original instanceof Uint8Array) || original.length > MAX_PDF ||
+      Buffer.from(original.subarray(0,5)).toString() !== '%PDF-') throw error();
+  if (!url) {
+    if (process.env.NODE_ENV === 'production') throw error();
+    return runPdfJob({original,items,filters,validateOnly},signal);
   }
-  const result=await pdf.save(),coverPages=new Set(items.filter(x=>x.type==='cover').map(x=>x.page));
-  if(!coverPages.size&&!Object.values(filters).some(f=>f?.name&&f.name!=='none'))return result;
-  const combined=await PDFDocument.load(result),out=await PDFDocument.create(),renderTask=pdfjs.getDocument({data:new Uint8Array(result),isEvalSupported:false,useSystemFonts:true});
-  try{const render=await renderTask.promise;for(let i=0;i<count;i++){const filter=filters[i];if(!coverPages.has(i)&&(!filter||filter.name==='none')){const [p]=await out.copyPages(combined,[i]);out.addPage(p);continue}
-   const page=await render.getPage(i+1),base=page.getViewport({scale:1}),scale=Math.min(2,2400/Math.max(base.width,base.height)),view=page.getViewport({scale}),canvas=createCanvas(Math.ceil(view.width),Math.ceil(view.height)),ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);await page.render({canvasContext:ctx,viewport:view}).promise;
-   const filtered=createCanvas(canvas.width,canvas.height),fctx=filtered.getContext('2d');fctx.filter=scanFilter(filter?.name,filter?.strength);fctx.drawImage(canvas,0,0);const image=await out.embedPng(filtered.toBuffer('image/png'));out.addPage([base.width,base.height]).drawImage(image,{x:0,y:0,width:base.width,height:base.height});
-  }return await out.save()}finally{await renderTask.destroy()}
- }finally{await viewerTask.destroy()}
+  const form = new FormData();
+  form.set('document',new Blob([original],{type:'application/pdf'}),'document.pdf');
+  if (!validateOnly) {
+    form.set('items',JSON.stringify(items));
+    form.set('filters',JSON.stringify(filters));
+  }
+  const timeout = AbortSignal.timeout(70000);
+  const response = await fetch(url + (validateOnly ? '/validate' : '/export'),{
+    method:'POST',body:form,redirect:'error',signal:signal ? AbortSignal.any([signal,timeout]) : timeout
+  });
+  const length = Number(response.headers.get('content-length'));
+  if (!response.ok || !Number.isSafeInteger(length) || length < 1 ||
+      length > (validateOnly ? 3 : MAX_RESULT) || response.headers.has('content-encoding')) {
+    await response.body?.cancel();
+    if (response.status === 503) throw Object.assign(error(),{code:'PDF_WORKER_BUSY'});
+    throw error();
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length !== length) throw error();
+  return checkResult(validateOnly ? Number(bytes.toString()) : bytes, validateOnly);
+}
+
+export function exportServerDocument(original,items,filters={},options) {
+  return submit(original,items,filters,false,options);
+}
+export function validateServerPdf(original,options) {
+  return submit(original,[],{},true,options);
 }

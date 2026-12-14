@@ -1,7 +1,7 @@
 xn--80ataleboo.xn--p1ai {
   encode zstd gzip
   request_body {
-    max_size 54MB
+    max_size 59MiB
   }
   reverse_proxy app:3000
 }

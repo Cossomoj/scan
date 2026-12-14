@@ -6,6 +6,49 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PDFDocument} from 'pdf-lib';
+import {crc32,deflateRawSync} from 'node:zlib';
+import {validateOfficeDocument} from '../converter/server.mjs';
+
+function packageWith(parts) {
+ const local=[],central=[];
+ let offset=0;
+ for (const path of parts) {
+  const name=Buffer.from(path),xml=Buffer.from('<root/>'),compressed=deflateRawSync(xml);
+  const header=Buffer.alloc(30);
+  header.writeUInt32LE(0x04034b50);
+  header.writeUInt16LE(20,4);
+  header.writeUInt16LE(8,8);
+  header.writeUInt32LE(crc32(xml),14);
+  header.writeUInt32LE(compressed.length,18);
+  header.writeUInt32LE(xml.length,22);
+  header.writeUInt16LE(name.length,26);
+  const entry=Buffer.alloc(46);
+  entry.writeUInt32LE(0x02014b50);
+  header.copy(entry,6,4);
+  entry.writeUInt32LE(offset,42);
+  local.push(header,name,compressed);central.push(entry,name);
+  offset+=header.length+name.length+compressed.length;
+ }
+ const index=Buffer.concat(central),end=Buffer.alloc(22);
+ end.writeUInt32LE(0x06054b50);end.writeUInt16LE(parts.length,8);end.writeUInt16LE(parts.length,10);
+ end.writeUInt32LE(index.length,12);end.writeUInt32LE(offset,16);
+ return Buffer.concat([...local,index,end]);
+}
+
+test('isolated converter checks OOXML structure, document type, content and expansion limits',()=>{
+ const names=['[Content_Types].xml','_rels/.rels','word/document.xml'];
+ const word=packageWith(names);
+ assert.doesNotThrow(()=>validateOfficeDocument(word,'docx'));
+ assert.doesNotThrow(()=>validateOfficeDocument(packageWith([...names.slice(0,2),'xl/workbook.xml']),'xlsx'));
+ assert.throws(()=>validateOfficeDocument(word,'xlsx'));
+ assert.throws(()=>validateOfficeDocument(word.subarray(0,50),'docx'));
+ assert.throws(()=>validateOfficeDocument(packageWith([...names,'word/vbaProject.bin']),'docx'));
+ const wrongSize=Buffer.from(word),directory=word.readUInt32LE(word.length-6);
+ wrongSize.writeUInt32LE(1,directory+24);
+ assert.throws(()=>validateOfficeDocument(wrongSize,'docx'));
+ wrongSize.writeUInt32LE(70*1024*1024,directory+24);
+ assert.throws(()=>validateOfficeDocument(wrongSize,'docx'));
+});
 
 test('office conversion accepts supported content and returns only a valid PDF',async()=>{
  const pdf=await PDFDocument.create();pdf.addPage();const result=Buffer.from(await pdf.save());let received;

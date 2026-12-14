@@ -6,13 +6,17 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 import cv2
 import numpy as np
-from PIL import Image, ImageFilter, UnidentifiedImageError
+from PIL import Image, ImageFilter, PngImagePlugin, UnidentifiedImageError
 from backend.processing import extract_signature
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+admission = asyncio.Semaphore(2)
 semaphore = asyncio.Semaphore(1)
+cv2.setNumThreads(1)
 MAX_BYTES = 2 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 900 * 700
+PngImagePlugin.MAX_TEXT_CHUNK = 64 * 1024
+PngImagePlugin.MAX_TEXT_MEMORY = 256 * 1024
 
 def remove_form_rules(alpha, neutral, min_fraction):
     """Remove long straight neutral runs, retaining ink that crosses them."""
@@ -82,26 +86,37 @@ def process_image(image):
 def health():
     return {'ok': True}
 
+def extract_png(data):
+    try:
+        with Image.open(io.BytesIO(data), formats=['PNG']) as image:
+            if image.width > 900 or image.height > 700 or image.is_animated:
+                return Response(status_code=400)
+            image.load()
+            result = process_image(image)
+    except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError):
+        return Response(status_code=400)
+    except Exception:
+        return Response(status_code=422)
+    if len(result) > MAX_BYTES:
+        return Response(status_code=413)
+    return Response(result, media_type='image/png', headers={'Cache-Control': 'no-store'})
+
+
 @app.post('/extract')
 async def extract(request: Request):
     if request.headers.get('content-type') != 'image/png':
         return Response(status_code=415)
-    data = bytearray()
-    async for chunk in request.stream():
-        data.extend(chunk)
-        if len(data) > MAX_BYTES:
-            return Response(status_code=413)
-    try:
-        image = Image.open(io.BytesIO(data))
-        if image.format != 'PNG' or image.width > 900 or image.height > 700:
-            return Response(status_code=400)
-        image.load()
-    except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError):
-        return Response(status_code=400)
-
-    async with semaphore:
+    if admission.locked():
+        return Response(status_code=503, headers={'Retry-After': '5'})
+    async with admission:
+        data = bytearray()
         try:
-            result = await asyncio.to_thread(process_image, image)
-        except Exception:
-            return Response(status_code=422)
-    return Response(result, media_type='image/png', headers={'Cache-Control': 'no-store'})
+            async with asyncio.timeout(10):
+                async for chunk in request.stream():
+                    if len(data) + len(chunk) > MAX_BYTES:
+                        return Response(status_code=413)
+                    data.extend(chunk)
+        except TimeoutError:
+            return Response(status_code=408)
+        async with semaphore:
+            return await asyncio.to_thread(extract_png, data)

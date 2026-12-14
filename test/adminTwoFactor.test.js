@@ -34,3 +34,48 @@ test('admin session is not created if email sending fails',async()=>{
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
  try{const r=await fetch(`http://127.0.0.1:${server.address().port}/api/admin/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({login:'Max',password:'secret'})});assert.equal(r.status,503);assert.equal(r.headers.get('set-cookie'),null);assert.equal(db.prepare('SELECT COUNT(*) n FROM admin_email_tokens').get().n,0)}finally{await new Promise(r=>server.close(r));db.close()}
 });
+
+test('admin login rotation, throttling and credential changes revoke stale access without logging identifiers',async()=>{
+ const db=new DatabaseSync(':memory:');
+ db.exec('CREATE TABLE users(id TEXT PRIMARY KEY,email TEXT,created INTEGER,last_seen INTEGER)');
+ const salt=Buffer.alloc(16,6),outbox=[],events=[];
+ const loginName='Max',password='private-test-password';
+ const start=async value=>{
+  const app=express();
+  app.use(express.json());
+  const credential=salt.toString('hex')+':'+scryptSync(value,salt,32).toString('hex');
+  setupAdmin(app,db,{credential,sendAdminMail:async m=>outbox.push(m),audit:event=>events.push(event)});
+  const server=app.listen(0,'127.0.0.1');
+  await new Promise(resolve=>server.once('listening',resolve));
+  return server;
+ };
+ let server=await start(password);
+ const call=(path,body,cookie)=>fetch('http://127.0.0.1:'+server.address().port+'/api/admin/'+path,{
+  method:body?'POST':'GET',headers:{'content-type':'application/json',...(cookie?{cookie}:{})},body:JSON.stringify(body)
+ });
+ const link=async()=>{
+  assert.equal((await call('login',{login:loginName,password})).status,200);
+  return /#verify=([\w-]{43})/.exec(outbox.at(-1).text)[1];
+ };
+ const close=()=>new Promise(resolve=>server.close(resolve));
+ try{
+  const first=await link(),cookie=(await call('verify',{token:first})).headers.get('set-cookie');
+  const next=await link(),renewed=(await call('verify',{token:next},cookie)).headers.get('set-cookie');
+  assert.equal((await call('session',undefined,cookie)).status,401);
+  assert.equal((await call('session',undefined,renewed)).status,200);
+  const outstanding=await link();
+  await call('clients/private-test-user/archive?q=private-test-query',{},renewed);
+  await close();server=await start(password);
+  assert.equal((await call('session',undefined,renewed)).status,200);
+  await close();server=await start('changed-test-password');
+  assert.equal((await call('session',undefined,renewed)).status,401);
+  assert.equal((await call('verify',{token:outstanding})).status,400);
+  for(let i=0;i<10;i++)await call('verify',{token:'bad'});
+  const limited=await call('verify',{token:'bad'});
+  assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'60');
+  assert.ok(events.some(e=>e.event==='admin.credential_changed'));
+  assert.ok(events.some(e=>e.route==='/api/admin/clients/:id/archive'&&e.status===404));
+  const log=JSON.stringify(events);
+  for(const secret of [password,first,next,outstanding,'private-test-user','private-test-query',renewed.split(';')[0]])assert.ok(!log.includes(secret));
+ }finally{await close();db.close()}
+});

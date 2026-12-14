@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Kontorka every five minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

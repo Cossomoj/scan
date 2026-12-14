@@ -4,4 +4,11 @@ data
 .git
 .env
 *.log
-
+ops/
+.env.*
+*.sqlite*
+*.pem
+*.key
+compose.override.yaml
+.github/
+output/

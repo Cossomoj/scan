@@ -16,14 +16,15 @@ export function createYooClient(settings, fetchImpl = fetch) {
     if (body) headers['Content-Type'] = 'application/json';
     if (idempotenceKey) headers['Idempotence-Key'] = idempotenceKey;
     const response = await fetchImpl('https://api.yookassa.ru/v3' + path, {
-      method, headers, ...(body ? {body: JSON.stringify(body)} : {}), signal: AbortSignal.timeout(20000),
+      method, headers, ...(body ? {body: JSON.stringify(body)} : {}), signal: AbortSignal.timeout(20000), redirect: 'error',
     });
     if (!response.ok) {
       const error = Error('ЮKassa не приняла запрос. Проверьте настройки магазина.');
       error.status = response.status;
       throw error;
     }
-    return response.json();
+    try { return await response.json(); }
+    catch { throw Error('ЮKassa вернула некорректный ответ.'); }
   };
 }
 
@@ -66,8 +67,9 @@ export function safeConfirmationUrl(value) {
   } catch { return false; }
 }
 
-export function matchesYooPayment(payment, order) {
+export function matchesYooPayment(payment, order, shopId) {
   return !!(payment && order && validYooId(payment.id) && payment.test === (order.test_mode === 1) &&
+    (payment.recipient === undefined || payment.recipient?.account_id === shopId) &&
     payment.metadata?.order_id === order.id && payment.metadata?.user_id === order.user_id &&
     payment.amount?.currency === 'RUB' && parseYooAmount(payment.amount?.value) === order.amount &&
     (order.test_mode === 1 || order.test_mode === 0));

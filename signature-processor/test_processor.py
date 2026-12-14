@@ -1,10 +1,27 @@
 import io
 import unittest
 from PIL import Image, ImageDraw
-from service import process_image
+from service import extract_png, process_image
 
 
 class ProcessingTest(unittest.TestCase):
+    def test_extract_accepts_only_a_bounded_single_frame_png(self):
+        image = Image.new('RGB', (160, 50), 'white')
+        data = io.BytesIO()
+        image.save(data, format='PNG')
+        response = extract_png(data.getvalue())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+        self.assertEqual(extract_png(data.getvalue()[:24]).status_code, 400)
+        for width, fmt in [(901, 'PNG'), (80, 'JPEG')]:
+            content = io.BytesIO()
+            Image.new('RGB', (width, 50), 'white').save(content, format=fmt)
+            self.assertEqual(extract_png(content.getvalue()).status_code, 400)
+        animation = io.BytesIO()
+        image.save(animation, format='PNG', save_all=True,
+                   append_images=[Image.new('RGB', image.size, 'blue')])
+        self.assertEqual(extract_png(animation.getvalue()).status_code, 400)
+
     def test_light_blue_stroke_gains_contrast_without_a_halo(self):
         image = Image.new('RGB', (71, 49), 'white')
         ImageDraw.Draw(image).line((5, 20, 65, 20), fill=(100, 110, 180), width=1)

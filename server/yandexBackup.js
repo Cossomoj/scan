@@ -4,26 +4,58 @@ import {existsSync,readFileSync,writeFileSync,renameSync,unlinkSync,mkdtempSync,
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const LEGACY_PUBLIC_URL='https://disk.yandex.ru/d/1XH02JqirYCoZA';
 const DEFAULT_FOLDER='disk:/DB/kontorka';
 const API='https://cloud-api.yandex.net/v1/disk';
+const RETRY_MS=15*60000;
+class BackupError extends Error {}
+const safeMessage=(error,fallback='Не удалось выполнить операцию с резервной копией.')=>error instanceof BackupError?error.message:fallback;
 const MAX_BYTES=50*1024*1024;
 const magic=Buffer.from('KONTORKA-BACKUP-1\n');
 const filePattern=/^kontorka-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[a-f0-9-]{36}\.kdb$/;
 const hex=b=>createHash('sha256').update(b).digest('hex');
 export function backupDue(now,lastSuccess){const day=Math.floor((now+3*3600000)/86400000),last=Math.floor(((lastSuccess||0)+3*3600000)/86400000),hour=new Date(now+3*3600000).getUTCHours();return hour>=3&&day>last}
 const writeAtomic=(path,data)=>{const tmp=path+'.'+randomUUID()+'.tmp';try{writeFileSync(tmp,data,{mode:0o600,flag:'wx'});renameSync(tmp,path)}finally{try{unlinkSync(tmp)}catch{}}};
-const loadKey=dir=>{const path=join(dir,'yandex-backup-key');try{const k=readFileSync(path);if(k.length!==32)throw Error('Неверный ключ шифрования резервных копий.');return k}catch(e){if(e.code!=='ENOENT')throw e;const key=randomBytes(32);try{writeFileSync(path,key,{mode:0o600,flag:'wx'});return key}catch(err){if(err.code==='EEXIST')return loadKey(dir);throw err}}};
+const loadKey=dir=>{const path=join(dir,'yandex-backup-key');try{const k=readFileSync(path);if(k.length!==32)throw new BackupError('Неверный ключ шифрования резервных копий.');return k}catch(e){if(e.code!=='ENOENT')throw e;const key=randomBytes(32);try{writeFileSync(path,key,{mode:0o600,flag:'wx'});return key}catch(err){if(err.code==='EEXIST')return loadKey(dir);throw err}}};
 function encrypt(data,key){const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv),body=Buffer.concat([cipher.update(data),cipher.final()]);return Buffer.concat([magic,iv,cipher.getAuthTag(),body])}
-function decrypt(data,key){if(!Buffer.isBuffer(data)||data.length<magic.length+28||!data.subarray(0,magic.length).equals(magic))throw Error('Неверный формат резервной копии.');const iv=data.subarray(magic.length,magic.length+12),tag=data.subarray(magic.length+12,magic.length+28),body=data.subarray(magic.length+28);try{const cipher=createDecipheriv('aes-256-gcm',key,iv);cipher.setAuthTag(tag);return Buffer.concat([cipher.update(body),cipher.final()])}catch{throw Error('Не удалось расшифровать копию. Проверьте ключ восстановления.')}}
-function parsePayload(data,key){const plaintext=decrypt(data,key);if(plaintext.length<4)throw Error('Неверный состав резервной копии.');const n=plaintext.readUInt32BE(0);if(!n||n>8192||n+4>plaintext.length)throw Error('Неверный состав резервной копии.');let p;try{p=JSON.parse(plaintext.subarray(4,n+4).toString('utf8'))}catch{throw Error('Неверный состав резервной копии.')}if(p?.version!==1||typeof p.accountKey!=='string'||typeof p.paymentKey!=='string')throw Error('Неверный состав резервной копии.');const database=plaintext.subarray(n+4),accountKey=Buffer.from(p.accountKey,'base64'),paymentKey=Buffer.from(p.paymentKey,'base64');if(database.length>MAX_BYTES||database.length<100||database.subarray(0,16).toString()!=='SQLite format 3\0'||accountKey.length!==32||paymentKey.length!==32||hex(database)!==p.sha256)throw Error('Резервная копия повреждена.');return {database,accountKey,paymentKey}}
-function validateDatabase(path){const db=new DatabaseSync(path,{readOnly:true});try{const result=db.prepare('PRAGMA integrity_check').all();if(result.length!==1||result[0].integrity_check!=='ok')throw Error('Проверка базы завершилась ошибкой.');const names=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));for(const table of ['users','account_assets','billing_orders','billing_wallets','yookassa_settings'])if(!names.has(table))throw Error('Копия не принадлежит этому сервису.');}finally{db.close()}}
+function decrypt(data,key){if(!Buffer.isBuffer(data)||data.length<magic.length+28||!data.subarray(0,magic.length).equals(magic))throw new BackupError('Неверный формат резервной копии.');const iv=data.subarray(magic.length,magic.length+12),tag=data.subarray(magic.length+12,magic.length+28),body=data.subarray(magic.length+28);try{const cipher=createDecipheriv('aes-256-gcm',key,iv);cipher.setAuthTag(tag);return Buffer.concat([cipher.update(body),cipher.final()])}catch{throw new BackupError('Не удалось расшифровать копию. Проверьте ключ восстановления.')}}
+function parsePayload(data,key){const plaintext=decrypt(data,key);if(plaintext.length<4)throw new BackupError('Неверный состав резервной копии.');const n=plaintext.readUInt32BE(0);if(!n||n>8192||n+4>plaintext.length)throw new BackupError('Неверный состав резервной копии.');let p;try{p=JSON.parse(plaintext.subarray(4,n+4).toString('utf8'))}catch{throw new BackupError('Неверный состав резервной копии.')}if(p?.version!==1||typeof p.accountKey!=='string'||typeof p.paymentKey!=='string')throw new BackupError('Неверный состав резервной копии.');const database=plaintext.subarray(n+4),accountKey=Buffer.from(p.accountKey,'base64'),paymentKey=Buffer.from(p.paymentKey,'base64');if(database.length>MAX_BYTES||database.length<100||database.subarray(0,16).toString()!=='SQLite format 3\0'||accountKey.length!==32||paymentKey.length!==32||hex(database)!==p.sha256)throw new BackupError('Резервная копия повреждена.');return {database,accountKey,paymentKey}}
+function validateDatabase(path){const db=new DatabaseSync(path,{readOnly:true});try{const result=db.prepare('PRAGMA integrity_check').all();if(result.length!==1||result[0].integrity_check!=='ok')throw new BackupError('Проверка базы завершилась ошибкой.');const names=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));for(const table of ['users','account_assets','billing_orders','billing_wallets','yookassa_settings'])if(!names.has(table))throw new BackupError('Копия не принадлежит этому сервису.');}finally{db.close()}}
 function unpackToTemp(buffer,key,dir){const p=parsePayload(buffer,key),path=join(dir,'restore.sqlite');writeFileSync(path,p.database,{mode:0o600,flag:'wx'});validateDatabase(path);return {...p,path}}
 function tempDir(){return mkdtempSync(join(tmpdir(),'kontorka-backup-'))}
-const folderPath=value=>{if(typeof value!=='string'||!/^disk:\/[^\r\n]{1,500}$/.test(value)||value.includes('..')||value.endsWith('/'))throw Error('Укажите путь к папке, например disk:/DB/kontorka.');return value};
-function transferUrl(value,{download=false,base}={}){let u;try{u=new URL(value,base)}catch{throw Error('Яндекс Диск вернул неверную ссылку.')}if(u.protocol!=='https:'||u.username||u.password||u.port||(!/(^|\.)disk\.yandex\.(ru|net|com)$/.test(u.hostname)&&!(download&&u.hostname==='mds.storage.yandex.net')))throw Error('Яндекс Диск вернул неверную ссылку.');return u.href}
-async function downloadBackup(fetcher,href){let url=transferUrl(href);const signal=AbortSignal.timeout(120000);for(let redirects=0;redirects<=3;redirects++){let response;try{response=await fetcher(url,{signal,redirect:'manual'})}catch{throw Error('Не удалось скачать резервную копию.')}if(![301,302,303,307,308].includes(response.status)){if(!response.ok)throw Error('Не удалось скачать резервную копию.');return response}const location=response.headers.get('location');if(!location||redirects===3)throw Error('Не удалось скачать резервную копию.');url=transferUrl(location,{download:true,base:url})}throw Error('Не удалось скачать резервную копию.')}
-async function responseBytes(response){const length=Number(response.headers.get('content-length'));if(length>MAX_BYTES*2)throw Error('Резервная копия слишком большая.');if(!response.body)throw Error('Пустой ответ Яндекс Диска.');const chunks=[];let total=0;for await(const chunk of response.body){total+=chunk.length;if(total>MAX_BYTES*2)throw Error('Резервная копия слишком большая.');chunks.push(chunk)}return Buffer.concat(chunks)}
+const folderPath=value=>{if(typeof value!=='string'||!/^disk:\/[^\r\n]{1,500}$/.test(value)||value.includes('..')||value.endsWith('/'))throw new BackupError('Укажите путь к папке, например disk:/DB/kontorka.');return value};
+function transferUrl(value,{download=false,upload=false,base}={}){
+ let u;
+ try{u=new URL(value,base)}catch{throw new BackupError('Яндекс Диск вернул неверную ссылку.')}
+ const allowed=/(^|\.)disk\.yandex\.(ru|net|com)$/.test(u.hostname)
+  || (download&&u.hostname==='mds.storage.yandex.net')
+  || (upload&&/^uploader[a-z0-9-]+\.dst\.yandex\.net$/.test(u.hostname));
+ if(u.protocol!=='https:'||u.username||u.password||u.port||!allowed)throw new BackupError('Яндекс Диск вернул неверную ссылку.');
+ return u.href
+}
+async function downloadBackup(fetcher,href){let url=transferUrl(href);const signal=AbortSignal.timeout(120000);for(let redirects=0;redirects<=3;redirects++){let response;try{response=await fetcher(url,{signal,redirect:'manual'})}catch{throw new BackupError('Не удалось скачать резервную копию.')}if(![301,302,303,307,308].includes(response.status)){if(!response.ok)throw new BackupError('Не удалось скачать резервную копию.');return response}const location=response.headers.get('location');if(!location||redirects===3)throw new BackupError('Не удалось скачать резервную копию.');url=transferUrl(location,{download:true,base:url})}throw new BackupError('Не удалось скачать резервную копию.')}
+async function responseBytes(response){const length=Number(response.headers.get('content-length'));if(length>MAX_BYTES*2)throw new BackupError('Резервная копия слишком большая.');if(!response.body)throw new BackupError('Пустой ответ Яндекс Диска.');const chunks=[];let total=0;for await(const chunk of response.body){total+=chunk.length;if(total>MAX_BYTES*2)throw new BackupError('Резервная копия слишком большая.');chunks.push(chunk)}return Buffer.concat(chunks)}
+async function remoteDigest(response,size){
+ if(!response.body)throw new BackupError('Пустой ответ Яндекс Диска.');
+ const hash=createHash('sha256');
+ let total=0;
+ for await(const chunk of response.body){
+  total+=chunk.length;
+  if(total>size)return null;
+  hash.update(chunk);
+ }
+ return total===size?hash.digest('hex'):null;
+}
+
+// A local health signal for the project timer. Do not return or log configuration fields.
+export function backupHealthy(dataDir, now=Date.now()){
+ try{
+  const key=readFileSync(join(dataDir,'yandex-backup-key'));
+  const bytes=readFileSync(join(dataDir,'yandex-backup-config'));
+  const {lastSuccess,retry,shared}=JSON.parse(decrypt(bytes,key).toString('utf8'));
+  return !retry && !shared && Number.isSafeInteger(lastSuccess) && lastSuccess<=now &&
+    now-lastSuccess<26*3600000 && statSync(join(dataDir,'sign.sqlite')).size<MAX_BYTES*0.9;
+ }catch{return false}
+}
 
 // Called before opening the application database. A pending restore is applied offline.
 export async function applyPendingBackupRestore(dataDir){
@@ -43,23 +75,174 @@ export async function applyPendingBackupRestore(dataDir){
  finally{rmSync(temp,{recursive:true,force:true})}
 }
 
-export function setupYandexBackup(app,{db,dataDir,auth,fetcher=fetch,clock=Date.now,beginMaintenance=()=>{},restart=()=>process.exit(0),schedule=true}){
+export function setupYandexBackup(app,{db,dataDir,auth,fetcher=fetch,clock=Date.now,beginMaintenance=()=>{},restart=()=>process.exit(0),schedule=true,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
  let key=loadKey(dataDir),busy=false,lastError='',lastSuccess=0;const configPath=join(dataDir,'yandex-backup-config');
- const readConfig=()=>{if(!existsSync(configPath))return null;try{return JSON.parse(decrypt(readFileSync(configPath),key).toString('utf8'))}catch{throw Error('Не удалось прочитать настройки Яндекс Диска. Проверьте ключ восстановления.')}};
+ const readConfig=()=>{if(!existsSync(configPath))return null;try{return JSON.parse(decrypt(readFileSync(configPath),key).toString('utf8'))}catch{throw new BackupError('Не удалось прочитать настройки Яндекс Диска. Проверьте ключ восстановления.')}};
  const saveConfig=c=>writeAtomic(configPath,encrypt(Buffer.from(JSON.stringify(c)),key));
- const api=async(c,path,params={},method='GET')=>{const u=new URL(API+path);for(const [k,v] of Object.entries(params))u.searchParams.set(k,String(v));let r;try{r=await fetcher(u,{method,headers:{Authorization:'OAuth '+c.token},signal:AbortSignal.timeout(30000),redirect:'error'})}catch{throw Error('Не удалось связаться с Яндекс Диском.')}if(!r.ok)throw Error(r.status===401||r.status===403?'Яндекс Диск отклонил токен или доступ к папке.':'Яндекс Диск вернул ошибку. Проверьте папку и попробуйте снова.');return r.json()};
- const ensureFolder=async(c,{connecting=false}={})=>{const info=await api(c,'/resources',{path:c.folder,fields:'type,resource_id'});if(info.type!=='dir'||typeof info.resource_id!=='string'||!info.resource_id)throw Error('Указанный путь не является доступной папкой на Яндекс Диске.');if(c.folderId&&c.folderId!==info.resource_id)throw Error('Папка на Яндекс Диске изменилась. Проверьте настройки резервного копирования.');if(!c.folderId&&!connecting){const old=await api(c,'/public/resources',{public_key:LEGACY_PUBLIC_URL,fields:'type,resource_id'});if(old.type!=='dir'||old.resource_id!==info.resource_id)throw Error('Указанный путь не совпадает с ранее подключённой папкой.');c.folderId=info.resource_id;saveConfig(c)}return info.resource_id};
- const makeSnapshot=async()=>{const dir=tempDir();try{const path=join(dir,'snapshot.sqlite');await backup(db,path);if(statSync(path).size>MAX_BYTES)throw Error('База слишком велика для резервного копирования (максимум 50 МБ).');const database=readFileSync(path),p={version:1,sha256:hex(database),accountKey:readFileSync(join(dataDir,'account-secret')).toString('base64'),paymentKey:readFileSync(join(dataDir,'payment-settings-key')).toString('base64')},meta=Buffer.from(JSON.stringify(p)),size=Buffer.alloc(4);size.writeUInt32BE(meta.length);return encrypt(Buffer.concat([size,meta,database]),key)}finally{rmSync(dir,{recursive:true,force:true})}};
- const run=async()=>{if(busy)throw Error('Операция с резервной копией уже выполняется.');const c=readConfig();if(!c)throw Error('Сначала подключите Яндекс Диск.');busy=true;try{await ensureFolder(c);const data=await makeSnapshot(),name='kontorka-'+new Date(clock()).toISOString().slice(0,19).replace(/:/g,'-')+'-'+randomUUID()+'.kdb',link=await api(c,'/resources/upload',{path:c.folder+'/'+name,overwrite:'false'});const url=transferUrl(link.href);const r=await fetcher(url,{method:'PUT',body:data,headers:{'Content-Type':'application/octet-stream'},signal:AbortSignal.timeout(120000),redirect:'error'});if(!r.ok)throw Error('Не удалось загрузить копию на Яндекс Диск.');lastSuccess=clock();lastError='';saveConfig({...c,lastSuccess,lastError:''});return {name,time:lastSuccess}}catch(e){lastError=e.message||'Не удалось создать резервную копию.';try{saveConfig({...c,lastError})}catch{}throw Error(lastError)}finally{busy=false}};
- const list=async()=>{const c=readConfig();if(!c)throw Error('Сначала подключите Яндекс Диск.');await ensureFolder(c);const entries=[];for(let offset=0;offset<10000;offset+=100){const r=await api(c,'/resources',{path:c.folder,limit:100,offset,fields:'_embedded.items.name,_embedded.items.type,_embedded.items.modified,_embedded.items.size,_embedded.total'});const batch=r._embedded?.items||[];entries.push(...batch.filter(x=>x.type==='file'&&filePattern.test(x.name)).map(x=>({name:x.name,modified:x.modified,size:x.size})));if(batch.length<100)break}return entries.sort((a,b)=>b.name.localeCompare(a.name))};
- app.get('/api/admin/backups/settings',auth,(_req,res)=>{try{const c=readConfig(),statusPath=join(dataDir,'yandex-restore-status.json');let restoreStatus=null;try{restoreStatus=JSON.parse(readFileSync(statusPath,'utf8'))}catch{}res.json({configured:!!c,folder:c?.folder||DEFAULT_FOLDER,lastSuccess:lastSuccess||c?.lastSuccess||null,lastError:lastError||c?.lastError||'',restoreStatus,busy})}catch(e){res.status(500).json({error:e.message})}});
- app.put('/api/admin/backups/settings',auth,async(req,res)=>{if(busy)return res.status(409).json({error:'Операция с резервной копией уже выполняется.'});busy=true;let saved=false;try{const previous=readConfig(),folder=folderPath(req.body?.folder),token=req.body?.token||previous?.token;if(typeof token!=='string'||token.length<10||token.length>2048||/\s/.test(token))throw Error('Укажите OAuth-токен Яндекс Диска.');const same=previous?.folder===folder,c={folder,token,lastSuccess:same?previous?.lastSuccess||0:0,...(same&&previous?.folderId?{folderId:previous.folderId}:{})};c.folderId=await ensureFolder(c,{connecting:true});saveConfig(c);if(!same)lastSuccess=0;lastError='';saved=true;res.json({configured:true,folder})}catch(e){res.status(400).json({error:e.message})}finally{busy=false;if(saved&&schedule)setImmediate(()=>run().catch(()=>{}))}});
+ const api = async (c,path,params={}, {allowMissing=false}={}) => {
+  const u = new URL(API+path);
+  for (const [k,v] of Object.entries(params)) u.searchParams.set(k,String(v));
+  let r;
+  try {
+   r = await fetcher(u,{method:'GET',headers:{Authorization:'OAuth '+c.token},signal:AbortSignal.timeout(30000),redirect:'error'});
+  } catch {
+   throw new BackupError('Не удалось связаться с Яндекс Диском.');
+  }
+  if (allowMissing && r.status===404) return null;
+  if (!r.ok) throw new BackupError(r.status===401||r.status===403?'Яндекс Диск отклонил токен или доступ к папке.':'Яндекс Диск вернул ошибку. Проверьте папку и попробуйте снова.');
+  try {
+   const result = await r.json();
+   if (!result || typeof result!=='object' || Array.isArray(result)) throw new Error();
+   return result;
+  } catch {
+   throw new BackupError('Не удалось прочитать ответ Яндекс Диска.');
+  }
+ };
+ const ensureFolder=async(c,{connecting=false}={})=>{
+  const info=await api(c,'/resources',{path:c.folder,fields:'type,resource_id,public_key,public_url'});
+  if(info.type!=='dir'||typeof info.resource_id!=='string'||!info.resource_id)throw new BackupError('Указанный путь не является доступной папкой на Яндекс Диске.');
+  if((!connecting&&!c.folderId)||(c.folderId&&c.folderId!==info.resource_id))throw new BackupError('Папка на Яндекс Диске изменилась. Проверьте настройки резервного копирования.');
+  c.shared=Boolean(info.public_key||info.public_url);
+  if(c.shared){
+   if(connecting)throw new BackupError('Отключите публичную ссылку на папку резервных копий в Яндекс Диске.');
+   console.warn('backup_folder_public');
+  }
+  return info.resource_id;
+ };
+ const makeSnapshot=async()=>{const dir=tempDir();try{const path=join(dir,'snapshot.sqlite');await backup(db,path);if(statSync(path).size>MAX_BYTES)throw new BackupError('База слишком велика для резервного копирования (максимум 50 МБ).');const database=readFileSync(path),p={version:1,sha256:hex(database),accountKey:readFileSync(join(dataDir,'account-secret')).toString('base64'),paymentKey:readFileSync(join(dataDir,'payment-settings-key')).toString('base64')},meta=Buffer.from(JSON.stringify(p)),size=Buffer.alloc(4);size.writeUInt32BE(meta.length);return encrypt(Buffer.concat([size,meta,database]),key)}finally{rmSync(dir,{recursive:true,force:true})}};
+ const verify = async (c, fresh) => {
+  const {name, size, sha256, started} = c.pending;
+  const path = c.folder+'/'+name;
+  // 202 means the uploader accepted the bytes, but the file can still be absent.
+  // Never send a second PUT while waiting for the first one to become visible.
+  for (const delay of fresh ? [0, 500, 1500, 3000] : [0]) {
+   if (delay) await wait(delay);
+   const item = await api(c, '/resources', {path, fields:'type,size,sha256'}, {allowMissing:true});
+   if (!item) {
+    if (!fresh && clock()-started >= RETRY_MS) return false;
+    continue;
+   }
+   if (item.type!=='file' || item.size!==size) {
+    delete c.pending;
+    throw new BackupError('Размер файла на Яндекс Диске не совпал с размером резервной копии.');
+   }
+   let digest = item.sha256;
+   if (!digest) {
+    // SHA-256 is not guaranteed in the metadata. Verify the encrypted bytes directly.
+    const link = await api(c, '/resources/download', {path});
+    const response = await downloadBackup(fetcher, link.href);
+    digest = await remoteDigest(response, size);
+   }
+   if (typeof digest!=='string' || digest.toLowerCase()!==sha256) {
+    delete c.pending;
+    throw new BackupError('Контрольная сумма файла на Яндекс Диске не совпала.');
+   }
+   return true;
+  }
+  throw new BackupError('Яндекс Диск ещё не подтвердил загрузку. Проверка повторится автоматически.');
+ };
+ const run = async () => {
+  if (busy) throw new BackupError('Операция с резервной копией уже выполняется.');
+  const c = readConfig();
+  if (!c) throw new BackupError('Сначала подключите Яндекс Диск.');
+  busy=true;
+  try {
+   await ensureFolder(c);
+   if (!c.pending || !await verify(c, false)) {
+    const data = await makeSnapshot();
+    const started = clock();
+    const name = 'kontorka-'+new Date(started).toISOString().slice(0,19).replace(/:/g,'-')+'-'+randomUUID()+'.kdb';
+    const link = await api(c, '/resources/upload', {path:c.folder+'/'+name, overwrite:'false'});
+    const url = transferUrl(link.href, {upload:true});
+    // Save only the fingerprint and filename. A restart or lost PUT response
+    // must not turn a completed transfer into a second copy.
+    c.pending = {name, size:data.length, sha256:hex(data), started};
+    saveConfig(c);
+    let response;
+    try {
+     response = await fetcher(url, {method:'PUT',body:data,headers:{'Content-Type':'application/octet-stream'},signal:AbortSignal.timeout(120000),redirect:'error'});
+    } catch {
+     throw new BackupError('Яндекс Диск не ответил при загрузке. Проверка повторится автоматически.');
+    }
+    if (!response.ok) {
+     if (response.status < 500) delete c.pending;
+     throw new BackupError('Не удалось загрузить копию на Яндекс Диск.');
+    }
+    await verify(c, true);
+   }
+   // A delayed confirmation belongs to the day of the snapshot.
+   const {name, started} = c.pending;
+   saveConfig({...c, pending:undefined, lastSuccess:started, lastError:'', retry:false});
+   lastSuccess=started;
+   lastError='';
+   return {name,time:started};
+  } catch (e) {
+   lastError = safeMessage(e,'Не удалось создать или проверить резервную копию.');
+   try {saveConfig({...c,lastError,retry:true})} catch {}
+   throw new BackupError(lastError);
+  } finally {
+   busy=false;
+  }
+ };
+ const list=async(c=readConfig())=>{if(!c)throw new BackupError('Сначала подключите Яндекс Диск.');await ensureFolder(c);const entries=[];for(let offset=0;offset<10000;offset+=100){const r=await api(c,'/resources',{path:c.folder,limit:100,offset,fields:'_embedded.items.name,_embedded.items.type,_embedded.items.modified,_embedded.items.size,_embedded.total'});const batch=r._embedded?.items||[];entries.push(...batch.filter(x=>x.type==='file'&&filePattern.test(x.name)).map(x=>({name:x.name,modified:x.modified,size:x.size})));if(batch.length<100)break}return entries.sort((a,b)=>b.name.localeCompare(a.name))};
+ app.get('/api/admin/backups/settings',auth,(_req,res)=>{try{const c=readConfig(),statusPath=join(dataDir,'yandex-restore-status.json');let restoreStatus=null;try{restoreStatus=JSON.parse(readFileSync(statusPath,'utf8'))}catch{}res.json({configured:!!c,folder:c?.folder||DEFAULT_FOLDER,lastSuccess:lastSuccess||c?.lastSuccess||null,lastError:lastError||(c?.retry?c.lastError:'')||'',restoreStatus,busy})}catch(e){res.status(500).json({error:safeMessage(e)})}});
+ app.put('/api/admin/backups/settings',auth,async(req,res)=>{
+  if(busy)return res.status(409).json({error:'Операция с резервной копией уже выполняется.'});
+  busy=true;
+  let start=false;
+  try {
+   const previous=readConfig(),folder=folderPath(req.body?.folder),token=req.body?.token||previous?.token;
+   if(typeof token!=='string'||token.length<10||token.length>2048||/\s/.test(token))throw new BackupError('Укажите OAuth-токен Яндекс Диска.');
+   const same=previous?.folder===folder;
+   const c=same?{...previous,token}:{folder,token,lastSuccess:0};
+   c.folderId=await ensureFolder(c,{connecting:true});
+   saveConfig(c);
+   if(!same)lastSuccess=0;
+   lastError='';
+   start=!same||!c.lastSuccess||c.pending||c.retry||backupDue(clock(),c.lastSuccess);
+   res.json({configured:true,folder});
+  } catch(e) {
+   res.status(400).json({error:safeMessage(e)});
+  } finally {
+   busy=false;
+   if(start&&schedule)setImmediate(()=>tick(true));
+  }
+ });
  app.get('/api/admin/backups/recovery-key',auth,(_req,res)=>res.json({key:key.toString('base64')}));
- app.put('/api/admin/backups/recovery-key',auth,(req,res)=>{try{if(existsSync(configPath)||busy)throw Error('Импорт ключа доступен до подключения Диска.');const input=req.body?.key;if(typeof input!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(input))throw Error('Неверный ключ восстановления.');const decoded=Buffer.from(input,'base64');if(decoded.length!==32)throw Error('Неверный ключ восстановления.');writeAtomic(join(dataDir,'yandex-backup-key'),decoded);key=decoded;res.json({ok:true})}catch(e){res.status(400).json({error:e.message})}});
- app.get('/api/admin/backups',auth,async(_req,res)=>{try{res.json({items:await list()})}catch(e){res.status(503).json({error:e.message})}});
- app.post('/api/admin/backups',auth,async(_req,res)=>{try{res.json(await run())}catch(e){res.status(503).json({error:e.message})}});
- app.post('/api/admin/backups/restore',auth,async(req,res)=>{if(req.body?.confirm!=='ВОССТАНОВИТЬ'||!filePattern.test(req.body?.name||''))return res.status(400).json({error:'Выберите копию и подтвердите восстановление.'});if(busy)return res.status(409).json({error:'Другая операция ещё выполняется.'});busy=true;let dir,staged=false;try{const c=readConfig();if(!c)throw Error('Сначала подключите Яндекс Диск.');await ensureFolder(c);const link=await api(c,'/resources/download',{path:c.folder+'/'+req.body.name});const r=await downloadBackup(fetcher,link.href);const bytes=await responseBytes(r);dir=tempDir();unpackToTemp(bytes,key,dir);writeAtomic(join(dataDir,'yandex-restore.pending'),encrypt(decrypt(bytes,key),key));staged=true;beginMaintenance();res.once('finish',()=>setTimeout(restart,250).unref());res.json({ok:true,message:'Восстановление начнётся после перезапуска сервиса.'})}catch(e){res.status(400).json({error:e.message||'Не удалось восстановить копию.'})}finally{if(dir)rmSync(dir,{recursive:true,force:true});if(!staged)busy=false}});
- let timer,startup;if(schedule){const tick=()=>{try{const c=readConfig();if(!c||busy)return;if(backupDue(clock(),lastSuccess||c.lastSuccess))run().catch(()=>{})}catch(e){lastError=e.message}};timer=setInterval(tick,15*60000);timer.unref();startup=setTimeout(tick,30000);startup.unref()}
- return {run,list,close:()=>{clearTimeout(startup);clearInterval(timer)}};
+ app.put('/api/admin/backups/recovery-key',auth,(req,res)=>{try{if(existsSync(configPath)||busy)throw new BackupError('Импорт ключа доступен до подключения Диска.');const input=req.body?.key;if(typeof input!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(input))throw new BackupError('Неверный ключ восстановления.');const decoded=Buffer.from(input,'base64');if(decoded.length!==32)throw new BackupError('Неверный ключ восстановления.');writeAtomic(join(dataDir,'yandex-backup-key'),decoded);key=decoded;res.json({ok:true})}catch(e){res.status(400).json({error:safeMessage(e)})}});
+ app.get('/api/admin/backups',auth,async(_req,res)=>{try{const c=readConfig();const items=await list(c);res.json({items,shared:c.shared})}catch(e){res.status(503).json({error:safeMessage(e)})}});
+ app.post('/api/admin/backups',auth,async(_req,res)=>{try{res.json(await run())}catch(e){res.status(503).json({error:safeMessage(e)})}});
+ app.post('/api/admin/backups/restore',auth,async(req,res)=>{if(req.body?.confirm!=='ВОССТАНОВИТЬ'||!filePattern.test(req.body?.name||''))return res.status(400).json({error:'Выберите копию и подтвердите восстановление.'});if(busy)return res.status(409).json({error:'Другая операция ещё выполняется.'});busy=true;let dir,staged=false;try{const c=readConfig();if(!c)throw new BackupError('Сначала подключите Яндекс Диск.');await ensureFolder(c);const link=await api(c,'/resources/download',{path:c.folder+'/'+req.body.name});const r=await downloadBackup(fetcher,link.href);const bytes=await responseBytes(r);dir=tempDir();unpackToTemp(bytes,key,dir);writeAtomic(join(dataDir,'yandex-restore.pending'),encrypt(decrypt(bytes,key),key));staged=true;beginMaintenance();res.once('finish',()=>setTimeout(restart,250).unref());res.json({ok:true,message:'Восстановление начнётся после перезапуска сервиса.'})}catch(e){res.status(400).json({error:safeMessage(e,'Не удалось восстановить копию.')})}finally{if(dir)rmSync(dir,{recursive:true,force:true});if(!staged)busy=false}});
+ const tick=async (initial=false)=>{
+  try {
+   const c=readConfig();
+   if(!c||busy)return;
+   if((initial&&!c.lastSuccess)||c.pending||c.retry||backupDue(clock(),lastSuccess||c.lastSuccess))await run();
+  } catch(e) {
+   lastError=safeMessage(e);
+  }
+ };
+ let timer,startup;
+ if(schedule){
+  timer=setInterval(tick,RETRY_MS);
+  timer.unref();
+  startup=setTimeout(tick,30000);
+  startup.unref();
+ }
+ // Operator-only check, deliberately not exposed via HTTP. This can run in
+ // a disposable container with only the key and settings mounted read-only.
+ const verifyLatest=async()=>{
+  const c=readConfig();
+  if(!c?.folderId)throw new BackupError('Папка не подтверждена.');
+  const [file]=await list();
+  if(!file)throw new BackupError('Нет копий для проверки.');
+  const path=c.folder+'/'+file.name;
+  const link=await api(c,'/resources/download',{path});
+  const bytes=await responseBytes(await downloadBackup(fetcher,link.href));
+  if(bytes.length!==file.size)throw new BackupError('Размер копии не совпадает.');
+  const dir=tempDir();
+  try{unpackToTemp(bytes,key,dir)}finally{rmSync(dir,{recursive:true,force:true})}
+  return {modified:file.modified,bytes:file.size};
+ };
+ return {run,list,tick,verifyLatest,close:()=>{clearTimeout(startup);clearInterval(timer)}};
 }
-

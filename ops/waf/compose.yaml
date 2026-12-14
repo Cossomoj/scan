@@ -1,0 +1,67 @@
+name: kontorka-waf
+x-engine: &engine
+  image: crowdsecurity/crowdsec@sha256:e89986940647f740f7ffd617e2d46d1a4032538bd1a9b3c24c94efb750093bda
+  mem_limit: 416m
+  cpus: 0.6
+  pids_limit: 96
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "3"}
+  environment:
+    DISABLE_ONLINE_API: "true"
+    CUSTOM_HOSTNAME: kontorka
+    COLLECTIONS: crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules
+    GOMEMLIMIT: 300MiB
+    GOMAXPROCS: "2"
+  volumes:
+    - config:/etc/crowdsec
+    - data:/var/lib/crowdsec/data
+    - ./local.yaml:/etc/crowdsec/config.yaml.local:ro
+    - ./acquisition.yaml:/etc/crowdsec/acquis.d/kontorka.yaml:ro
+    - ./rules.yaml:/etc/crowdsec/appsec-configs/kontorka.yaml:ro
+    - ./bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+services:
+  # Offline runtime. Only the explicit provisioning job can reach the Hub.
+  engine:
+    <<: *engine
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]
+    user: "1000:1000"
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:size=32m,nosuid,nodev,noexec,mode=1777","/run/crowdsec:size=1m,uid=1000,gid=1000"]
+    networks:
+      inspection:
+        aliases: [kontorka-appsec]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z -w 2 127.0.0.1 7422"]
+      interval: 20s
+      timeout: 4s
+      start_period: 25s
+      retries: 3
+  provision:
+    <<: *engine
+    profiles: [setup]
+    networks: [setup]
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        TEST_MODE=true /bin/bash /docker_start.sh
+        cscli collections inspect crowdsecurity/appsec-virtual-patching --no-metrics >/dev/null
+        cscli collections inspect crowdsecurity/appsec-generic-rules --no-metrics >/dev/null
+        # The bundled Hub data symlinks refer to root-only files in the image.
+        for item in /var/lib/crowdsec/data/*; do
+          if [ -L "$$item" ] && [ -f "$$item" ]; then
+            cp -L "$$item" "$$item.copy"
+            mv "$$item.copy" "$$item"
+          fi
+        done
+        find /etc/crowdsec /var/lib/crowdsec/data -xdev ! -type l ! -name config.yaml.local ! -name kontorka.yaml -exec chown 1000:1000 {} +
+volumes:
+  config:
+  data:
+networks:
+  inspection:
+    internal: true
+  setup: {}

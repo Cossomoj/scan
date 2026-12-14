@@ -15,8 +15,8 @@ test('admin authentication protects client data, counts events and expires sessi
   assert.equal((await call('/api/admin/clients')).status,401);assert.equal((await login('wrong')).status,401);
   let response=await login('test-password');assert.equal(response.status,200);assert.equal(response.headers.get('set-cookie'),null);assert.equal((await response.json()).verificationRequired,true);assert.equal(adminMail.to,'maksim@kuchermg.ru');const token=/#verify=([A-Za-z0-9_-]+)/.exec(adminMail.text)?.[1];assert.ok(token);response=await call('/api/admin/verify',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});assert.equal(response.status,200);const cookie=response.headers.get('set-cookie');assert.match(cookie,/HttpOnly/);assert.match(cookie,/Secure/);assert.match(cookie,/SameSite=Strict/);
   assert.equal((await call('/api/admin/stats',{headers:{cookie,origin:'https://evil.test'}})).status,403);
-  assert.equal((await call('/api/metrics/download',{method:'POST'})).status,204);
-  const stats=await(await call('/api/admin/stats',{headers:{cookie}})).json();assert.equal(stats.users.today,1);assert.equal(stats.downloads.total,1);
+  assert.equal((await call('/api/metrics/download',{method:'POST'})).status,404);
+  const stats=await(await call('/api/admin/stats',{headers:{cookie}})).json();assert.equal(stats.users.today,1);assert.equal(stats.downloads.total,0);
   const clients=await(await call('/api/admin/clients?q=reader',{headers:{cookie}})).json();assert.equal(clients.total,1);assert.equal(clients.users[0].texts,1);assert.equal(clients.users[0].signatures,1);
   now+=8*3600000+1;assert.equal((await call('/api/admin/clients',{headers:{cookie}})).status,401);
  }finally{await new Promise(r=>server.close(r));db.close()}

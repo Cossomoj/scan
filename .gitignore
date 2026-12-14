@@ -4,3 +4,13 @@ dist/
 data/
 *.log
 .taste-skill/
+ops/waf/bouncer_key_*
+compose.override.yaml
+.env.*
+*.sqlite*
+*.kdb
+*.pem
+*.key
+.playwright-cli/
+output/
+__pycache__/

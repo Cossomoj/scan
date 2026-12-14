@@ -1,0 +1,27 @@
+# Always use with "-p kontorka-check --env-file /dev/null", never with the production project name.
+services:
+  converter:
+    build:
+      args:
+        ALPINE_MIRROR: yandex
+  proxy:
+    profiles: [disabled]
+  app:
+    environment:
+      SMTP_HOST: ""
+      SMTP_USER: ""
+      SMTP_FROM: ""
+      SMTP_PASSWORD: ""
+      ADMIN_CREDENTIAL: ""
+      BILLING_ENABLED: "0"
+      TRUSTED_PROXY: "loopback"
+      APPSEC_KEY_FILE: /run/secrets/bouncer_key_kontorka
+      APPSEC_MODE: selective
+    volumes:
+      - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+    networks:
+      inspection: {}
+networks:
+  inspection:
+    external: true
+    name: kontorka-waf_inspection

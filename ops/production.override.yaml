@@ -1,0 +1,23 @@
+services:
+  converter:
+    build:
+      args:
+        ALPINE_MIRROR: yandex
+  proxy:
+    profiles: ["standalone-proxy"]
+  app:
+    ports:
+      - "172.18.0.1:3182:3000"
+    volumes:
+      - ./server/loginMail.js:/app/server/loginMail.js:ro
+      - /opt/list-sign-waf/bouncer_key_kontorka:/run/secrets/bouncer_key_kontorka:ro
+    environment:
+      APPSEC_KEY_FILE: /run/secrets/bouncer_key_kontorka
+      APPSEC_MODE: selective
+      TRUSTED_PROXY: "172.22.0.1"
+    networks:
+      inspection: {}
+networks:
+  inspection:
+    external: true
+    name: kontorka-waf_inspection

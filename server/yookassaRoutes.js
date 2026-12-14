@@ -1,20 +1,26 @@
 import {createYooClient,createTestPaymentPayload,createSettlementReceipt,matchesYooPayment,parseYooAmount,safeConfirmationUrl,validYooId} from './yookassa.js';
-import {CURRENT_TERMS_VERSION} from './billing.js';
+import {billingRateLimit,CURRENT_TERMS_VERSION,PLANS} from './billing.js';
 
 export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=process.env.BILLING_ENABLED==='1',clientFor=createYooClient}) {
  db.exec(`CREATE TABLE IF NOT EXISTS yookassa_payments (order_id TEXT PRIMARY KEY REFERENCES billing_orders(id) ON DELETE CASCADE, payment_id TEXT NOT NULL UNIQUE, shop_id TEXT NOT NULL)`);
  db.exec(`CREATE TABLE IF NOT EXISTS yookassa_refund_sync (shop_id TEXT PRIMARY KEY, cursor TEXT, last_completed INTEGER, last_error INTEGER)`);
  if(!db.prepare('PRAGMA table_info(yookassa_payments)').all().some(column=>column.name==='receipt_status'))db.exec('ALTER TABLE yookassa_payments ADD COLUMN receipt_status TEXT');
- const settingsForPayment=()=>{const s=paymentSettings.get();return s&&s.verified!==false&&['test','live'].includes(s.mode)&&s.secret.startsWith(s.mode+'_')?s:null};
+ const settingsForPayment=()=>{const s=paymentSettings.get();return s?.verified===true&&['test','live'].includes(s.mode)&&typeof s.secret==='string'&&s.secret.startsWith(s.mode+'_')?s:null};
  const findOrder=id=>db.prepare('SELECT * FROM billing_orders WHERE id=?').get(id);
  const link=(order,paymentId,shopId)=>{
   const existing=db.prepare('SELECT * FROM yookassa_payments WHERE order_id=? OR payment_id=?').get(order.id,paymentId);
   if(existing){if(existing.order_id!==order.id||existing.payment_id!==paymentId||existing.shop_id!==shopId)throw Error('Payment conflict');return}
   db.prepare('INSERT INTO yookassa_payments(order_id,payment_id,shop_id) VALUES (?,?,?)').run(order.id,paymentId,shopId);
  };
+ const fetchPayment=async(client,id)=>{
+  if(!validYooId(id))throw Error('Invalid payment ID');
+  const payment=await client('/payments/'+id);
+  if(payment?.id!==id)throw Error('Payment mismatch');
+  return payment;
+ };
  const reconcile=(payment,settings)=>{
   const order=typeof payment?.metadata?.order_id==='string'?findOrder(payment.metadata.order_id):null;
-  if(!order||Boolean(order.test_mode)!==(settings.mode==='test')||!matchesYooPayment(payment,order))throw Error('Payment mismatch');
+  if(!order||Boolean(order.test_mode)!==(settings.mode==='test')||!matchesYooPayment(payment,order,settings.shopId))throw Error('Payment mismatch');
   link(order,payment.id,settings.shopId);
   if(['pending','succeeded','canceled'].includes(payment.receipt_registration))db.prepare('UPDATE yookassa_payments SET receipt_status=? WHERE order_id=?').run(payment.receipt_registration,order.id);
   if(payment.status==='succeeded'&&payment.paid===true)billing.complete(order.id,payment.id,{userId:order.user_id,amount:order.amount,testMode:settings.mode==='test'});
@@ -22,8 +28,8 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
  };
  const reconcileRefund=(refund,settings,{requireDate=false}={})=>{
   if(refund?.status!=='succeeded'||!validYooId(refund.id)||!validYooId(refund.payment_id)||refund.amount?.currency!=='RUB')throw Error('Refund mismatch');
-  const amount=parseYooAmount(refund.amount.value),saved=db.prepare('SELECT * FROM yookassa_payments WHERE payment_id=?').get(refund.payment_id);
-  if(!saved||saved.shop_id!==settings.shopId||amount===null||amount<=0)throw Error('Refund mismatch');
+  const amount=parseYooAmount(refund.amount.value),saved=db.prepare('SELECT y.shop_id,o.test_mode FROM yookassa_payments y JOIN billing_orders o ON o.id=y.order_id WHERE y.payment_id=?').get(refund.payment_id);
+  if(!saved||saved.shop_id!==settings.shopId||saved.test_mode!==(settings.mode==='test'?1:0)||amount===null||amount<=0)throw Error('Refund mismatch');
   const createdAt=typeof refund.created_at==='string'?Date.parse(refund.created_at):undefined;
   if((requireDate||refund.created_at!==undefined)&&!Number.isSafeInteger(createdAt))throw Error('Refund date missing');
   billing.refund(refund.payment_id,refund.id,amount,{createdAt});
@@ -42,18 +48,19 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
      if(refund?.status!=='succeeded')continue;
      const saved=validYooId(refund.payment_id)?db.prepare('SELECT y.shop_id,o.status FROM yookassa_payments y JOIN billing_orders o ON o.id=y.order_id WHERE y.payment_id=?').get(refund.payment_id):null;
      if(!saved||saved.shop_id!==settings.shopId)continue;
-     if(saved.status==='pending')reconcile(await client('/payments/'+refund.payment_id),settings);
+     if(saved.status==='pending')reconcile(await fetchPayment(client,refund.payment_id),settings);
      reconcileRefund(refund,settings,{requireDate:true});
     }
     cursor=list.next_cursor||null;
     if(cursor)db.prepare('UPDATE yookassa_refund_sync SET cursor=?,last_error=NULL WHERE shop_id=?').run(cursor,settings.shopId);
     else{db.prepare('UPDATE yookassa_refund_sync SET cursor=NULL,last_completed=?,last_error=NULL WHERE shop_id=?').run(Date.now(),settings.shopId);break}
    }
-  }catch(error){db.prepare('UPDATE yookassa_refund_sync SET last_error=? WHERE shop_id=?').run(Date.now(),settings.shopId);console.error('YooKassa refund reconciliation failed:',error.message)}
+  }catch{db.prepare('UPDATE yookassa_refund_sync SET last_error=? WHERE shop_id=?').run(Date.now(),settings.shopId);console.error('YooKassa refund reconciliation failed')}
  };
- app.post('/api/billing/orders',accounts.requireSession,async(req,res)=>{
+ app.post('/api/billing/orders',accounts.requireSession,billingRateLimit(5,600000),async(req,res)=>{
   if(!enabled)return res.status(503).json({error:'Оплата пока недоступна.'});
   if(req.body?.termsVersion!==CURRENT_TERMS_VERSION)return res.status(409).json({error:'Условия тарифов обновились. Обновите страницу и выберите тариф ещё раз.'});
+  if(typeof req.body.kind!=='string'||!Object.hasOwn(PLANS,req.body.kind))return res.status(400).json({error:'Неизвестный тариф.'});
   const settings=settingsForPayment();if(!settings)return res.status(503).json({error:'Оплата пока не настроена.'});
   let order;
   try{
@@ -62,11 +69,11 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
     if(Date.now()-previous.created>=23*60*60*1000)return res.status(409).json({error:'Предыдущий платёж ещё проверяется. Обратитесь в поддержку.'});
     order={id:previous.id,userId:previous.user_id,kind:previous.kind,amount:previous.amount,testMode:!!previous.test_mode,receiptMode:previous.receipt_mode};
    }else order=billing.order(req.user.id,req.body?.kind,req.body?.amount,settings.mode==='test');
-  }catch(e){return res.status(400).json({error:e.message})}
+  }catch{return res.status(503).json({error:'Не удалось создать платёж. Попробуйте ещё раз.'})}
   try{
    const payment=await clientFor(settings)('/payments',{method:'POST',body:createTestPaymentPayload(order,req.user.email),idempotenceKey:order.id});
    const stored=findOrder(order.id);
-   if(!matchesYooPayment(payment,stored)||Boolean(stored.test_mode)!==(settings.mode==='test'))throw Error('Invalid payment');
+   if(!matchesYooPayment(payment,stored,settings.shopId)||Boolean(stored.test_mode)!==(settings.mode==='test'))throw Error('Invalid payment');
    if(payment.status==='succeeded'&&payment.paid===true){
     reconcile(payment,settings);
     return res.json({orderId:order.id,status:settings.mode==='test'?'test_paid':'paid',testMode:settings.mode==='test'});
@@ -82,21 +89,27 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
    return res.status(503).json({error:'Не удалось создать платёж. Попробуйте ещё раз.'});
   }
  });
- app.get('/api/billing/orders/:id',accounts.requireSession,async(req,res)=>{
+ app.get('/api/billing/orders/:id',accounts.requireSession,billingRateLimit(60,60000),async(req,res)=>{
   const order=billing.getOrder(req.params.id,req.user.id);if(!order)return res.sendStatus(404);
   if(order.status==='pending'){
    const saved=db.prepare('SELECT * FROM yookassa_payments WHERE order_id=?').get(order.id),settings=settingsForPayment();
-   if(saved&&settings&&saved.shop_id===settings.shopId)try{reconcile(await clientFor(settings)('/payments/'+saved.payment_id),settings)}catch{}
+   if(saved&&settings&&saved.shop_id===settings.shopId)try{reconcile(await fetchPayment(clientFor(settings),saved.payment_id),settings)}catch{}
   }
   res.json(billing.getOrder(req.params.id,req.user.id));
  });
+ let webhookRequests=0;
  app.post('/api/yookassa/webhook',async(req,res)=>{
   const event=req.body?.event,id=req.body?.object?.id;
   if(req.body?.type!=='notification'||!['payment.succeeded','payment.canceled','refund.succeeded'].includes(event)||!validYooId(id))return res.sendStatus(400);
+  if(webhookRequests>=16)return res.status(503).set('Retry-After','5').end();
   const settings=settingsForPayment();if(!settings)return res.sendStatus(503);
+  webhookRequests++;
   try{
    const client=clientFor(settings);
-   if(event.startsWith('payment.')){const payment=await client('/payments/'+id);if(payment.id!==id)throw Error('Payment mismatch');reconcile(payment,settings)}
+   if(event.startsWith('payment.')){
+    const payment=await fetchPayment(client,id);
+    if(event==='payment.'+payment.status)reconcile(payment,settings);
+   }
    else{
     const refund=await client('/refunds/'+id);
     if(refund.id!==id)throw Error('Refund mismatch');
@@ -104,6 +117,7 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
    }
    res.sendStatus(200);
   }catch{res.sendStatus(503)}
+  finally{webhookRequests--}
  });
  let processing=false;
  const processPending=async()=>{
@@ -114,30 +128,30 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
    const client=clientFor(settings);
    const pending=db.prepare("SELECT y.payment_id FROM yookassa_payments y JOIN billing_orders o ON o.id=y.order_id WHERE o.status='pending' AND o.test_mode=? AND y.shop_id=? LIMIT 30").all(settings.mode==='test'?1:0,settings.shopId);
    for(const row of pending){
-    try{reconcile(await client('/payments/'+row.payment_id),settings)}
-    catch(error){console.error('YooKassa payment reconciliation failed',row.payment_id,error.message)}
+    try{reconcile(await fetchPayment(client,row.payment_id),settings)}
+    catch{console.error('YooKassa payment reconciliation failed')}
    }
    if(settings.mode!=='live')return;
    await syncRefunds(client,settings);
    for(const row of db.prepare('SELECT DISTINCT user_id FROM billing_plan_queue').all()){
-    try{billing.state(row.user_id)}catch(error){console.error('Plan activation failed',row.user_id,error.message)}
+    try{billing.state(row.user_id)}catch{console.error('Plan activation failed')}
    }
    const receipts=db.prepare("SELECT y.payment_id FROM yookassa_payments y JOIN billing_orders o ON o.id=y.order_id WHERE o.status='paid' AND y.shop_id=? AND (y.receipt_status IS NULL OR y.receipt_status='pending') ORDER BY o.created DESC LIMIT 30").all(settings.shopId);
    for(const row of receipts){
-    try{reconcile(await client('/payments/'+row.payment_id),settings)}
-    catch(error){console.error('YooKassa receipt status failed',row.payment_id,error.message)}
+    try{reconcile(await fetchPayment(client,row.payment_id),settings)}
+    catch{console.error('YooKassa receipt status failed')}
    }
    const jobs=db.prepare("SELECT j.*,o.amount,o.kind,o.user_id,o.transaction_id,u.email,y.shop_id FROM billing_receipt_jobs j JOIN billing_orders o ON o.id=j.order_id JOIN users u ON u.id=o.user_id JOIN yookassa_payments y ON y.order_id=o.id WHERE j.status IN ('pending','submitted') AND y.shop_id=? AND (j.last_attempt IS NULL OR j.last_attempt<?) ORDER BY j.created LIMIT 30").all(settings.shopId,Date.now()-300000);
    for(const job of jobs){
     try{
      if(job.first_attempt&&!job.receipt_id&&Date.now()-job.first_attempt>=23*60*60*1000){
       db.prepare("UPDATE billing_receipt_jobs SET status='manual' WHERE order_id=?").run(job.order_id);
-      console.error('YooKassa receipt requires manual verification',job.order_id);
+      console.error('YooKassa receipt requires manual verification');
       continue;
      }
      if(job.receipt_id&&Date.now()-job.first_attempt>=3*86400000){
       db.prepare("UPDATE billing_receipt_jobs SET status='manual' WHERE order_id=?").run(job.order_id);
-      console.error('YooKassa receipt registration timed out',job.order_id);
+      console.error('YooKassa receipt registration timed out');
       continue;
      }
      const attempted=Date.now();
@@ -148,12 +162,12 @@ export function setupYooKassa(app,{db,billing,paymentSettings,accounts,enabled=p
      if(!receipt||typeof receipt.id!=='string'||receipt.payment_id!==job.transaction_id||!['pending','succeeded','canceled'].includes(receipt.status))throw Error('Invalid receipt');
      const status=receipt.status==='succeeded'?'succeeded':receipt.status==='canceled'?'manual':'submitted';
      db.prepare('UPDATE billing_receipt_jobs SET receipt_id=?,status=? WHERE order_id=?').run(receipt.id,status,job.order_id);
-     if(status==='manual')console.error('YooKassa receipt rejected',job.order_id);
-    }catch(error){console.error('YooKassa receipt processing failed',job.order_id,error.message)}
+     if(status==='manual')console.error('YooKassa receipt rejected');
+    }catch{console.error('YooKassa receipt processing failed')}
    }
   }finally{processing=false}
  };
- const run=()=>processPending().catch(error=>console.error('YooKassa background processing failed',error.message));
+ const run=()=>processPending().catch(()=>console.error('YooKassa background processing failed'));
  const startup=setTimeout(run,1000),timer=setInterval(run,60000);
  startup.unref();timer.unref();
  return {processPending,close:()=>{clearTimeout(startup);clearInterval(timer)}};

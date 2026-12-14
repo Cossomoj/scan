@@ -48,6 +48,7 @@ export function setupBilling(db,{clock=Date.now}={}) {
  CREATE TABLE IF NOT EXISTS billing_refund_days (
   day INTEGER PRIMARY KEY, count INTEGER NOT NULL, amount INTEGER NOT NULL
  );
+ CREATE TABLE IF NOT EXISTS download_days (day INTEGER PRIMARY KEY,count INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS billing_migrations (name TEXT PRIMARY KEY);
  DROP TRIGGER IF EXISTS billing_new_user;`);
  // Remove the old wallet data while preserving paid-order history and plans.
@@ -100,16 +101,28 @@ export function setupBilling(db,{clock=Date.now}={}) {
  const freeRemaining=userId=>db.prepare("SELECT 1 FROM billing_ledger WHERE user_id=? AND kind='document_free' LIMIT 1").get(userId)?0:1;
  const state=userId=>{let w=ensure(userId),active=!!(w.plan&&w.expires>clock()&&(w.unlimited_legacy||w.remaining>0));const pending=db.prepare('SELECT COUNT(*) count,COALESCE(SUM(amount),0) amount FROM billing_refunds WHERE user_id=? AND resolved=0 AND test_mode=0').get(userId);if(!active&&!pending.count){const next=db.prepare('SELECT q.rowid,q.*,o.terms_version FROM billing_plan_queue q JOIN billing_orders o ON o.id=q.order_id WHERE q.user_id=? ORDER BY q.created,q.rowid LIMIT 1').get(userId);if(next){const p=PLANS[next.plan];if(!p)throw Error('Некорректный тариф в очереди.');const legacy=next.plan==='daily'&&next.terms_version===1;db.prepare('UPDATE billing_wallets SET plan=?,remaining=?,expires=?,unlimited_legacy=?,terms_version=? WHERE user_id=?').run(next.plan,p.documents,clock()+p.days*86400000,legacy?1:0,next.terms_version,userId);if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yookassa_payments'").get()&&db.prepare('SELECT 1 FROM yookassa_payments WHERE order_id=?').get(next.order_id))db.prepare("INSERT OR IGNORE INTO billing_receipt_jobs(order_id,created) SELECT id,? FROM billing_orders WHERE id=? AND test_mode=0 AND receipt_mode='full_prepayment'").run(clock(),next.order_id);db.prepare('DELETE FROM billing_plan_queue WHERE order_id=?').run(next.order_id);w=ensure(userId);active=true}}const queued=db.prepare('SELECT count(*) n FROM billing_plan_queue WHERE user_id=?').get(userId).n;const free=freeRemaining(userId),downloadLimit=active?(w.unlimited_legacy?null:PLANS[w.plan].documents):1;return {plan:active?w.plan:null,remaining:active?(w.unlimited_legacy?null:w.remaining):0,downloadLimit,downloadUsed:downloadLimit===null?null:active?Math.max(0,downloadLimit-w.remaining):1-free,signatureLimit:active?(w.terms_version===1?100:PLANS[w.plan].signatures):10,freeRemaining:free,expires:active?w.expires:null,queued,review:pending.count>0,refundPending:pending.amount}};
  const stateTransaction=userId=>{db.exec('SAVEPOINT billing_state');try{const result=state(userId);db.exec('RELEASE billing_state');return result}catch(error){db.exec('ROLLBACK TO billing_state; RELEASE billing_state');throw error}};
- const debit=(userId,requestId,fingerprint='')=>transaction(()=>{
-  if(!/^[a-zA-Z0-9-]{16,80}$/.test(requestId||''))throw Error('Некорректный идентификатор операции.');
+ // Rendering is expensive. Check before starting it, then recheck in the debit
+ // transaction because a refund or expiry can happen while a PDF is rendering.
+ const checkDebit=(userId,requestId,fingerprint='')=>{
+  if(typeof requestId!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(requestId))throw Error('Некорректный идентификатор операции.');
+  const current=stateTransaction(userId);
+  if(current.review){const e=Error('Операция приостановлена после возврата. Обратитесь в поддержку.');e.code='REFUND_REVIEW';throw e}
   const prior=db.prepare('SELECT kind,detail FROM billing_ledger WHERE user_id=? AND request_id=?').get(userId,requestId);
-  if(prior){if(prior.detail!==fingerprint)throw Error('Идентификатор операции уже использован для другого документа.');return {kind:prior.kind,...stateTransaction(userId),repeated:true}}
-  if(stateTransaction(userId).review){const e=Error('Операция приостановлена после возврата. Обратитесь в поддержку.');e.code='REFUND_REVIEW';throw e}
-  const w=ensure(userId);let kind;
-  if(w.plan&&w.expires>clock()&&(w.unlimited_legacy||w.remaining>0)){kind='document_plan';if(!w.unlimited_legacy)db.prepare('UPDATE billing_wallets SET remaining=remaining-1 WHERE user_id=?').run(userId)}
-  else if(freeRemaining(userId))kind='document_free';
-  else {const e=Error('Бесплатное скачивание уже использовано. Выберите тариф, чтобы скачать документ.');e.code='INSUFFICIENT_FUNDS';throw e}
-  db.prepare('INSERT INTO billing_ledger VALUES (?,?,?,?,?,?,?)').run(randomUUID(),userId,clock(),kind,0,fingerprint,requestId);
+  if(prior){
+   if(prior.detail!==fingerprint||!['document_plan','document_free'].includes(prior.kind))throw Error('Идентификатор операции уже использован для другого документа.');
+   return {kind:prior.kind,...current,repeated:true};
+  }
+  if(!current.plan&&!current.freeRemaining){const e=Error('Бесплатное скачивание уже использовано. Выберите тариф, чтобы скачать документ.');e.code='INSUFFICIENT_FUNDS';throw e}
+  return {kind:current.plan?'document_plan':'document_free',repeated:false};
+ };
+ const debit=(userId,requestId,fingerprint='')=>transaction(()=>{
+  const check=checkDebit(userId,requestId,fingerprint);
+  if(check.repeated)return check;
+  const {kind}=check;
+  if(kind==='document_plan')db.prepare('UPDATE billing_wallets SET remaining=remaining-1 WHERE user_id=? AND unlimited_legacy=0').run(userId);
+  const downloadedAt=clock();
+  db.prepare('INSERT INTO billing_ledger VALUES (?,?,?,?,?,?,?)').run(randomUUID(),userId,downloadedAt,kind,0,fingerprint,requestId);
+  db.prepare('INSERT INTO download_days(day,count) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET count=count+1').run(paymentDay(downloadedAt));
   return {kind,...stateTransaction(userId),repeated:false};
  });
  const adjust=(userId,{plan,resolveRefunds})=>transaction(()=>{
@@ -119,7 +132,7 @@ export function setupBilling(db,{clock=Date.now}={}) {
   return stateTransaction(userId);
  });
  const order=(userId,kind,amount,testMode=false)=>transaction(()=>{
-  ensure(userId);let sum;if(Object.hasOwn(PLANS,kind))sum=PLANS[kind].price;else throw Error('Неизвестный тариф.');
+  ensure(userId);let sum;if(typeof kind==='string'&&Object.hasOwn(PLANS,kind))sum=PLANS[kind].price;else throw Error('Неизвестный тариф.');
   const id=randomUUID(),receiptMode='full_payment';db.prepare('INSERT INTO billing_orders (id,user_id,kind,amount,status,created,test_mode,receipt_mode,terms_version) VALUES (?,?,?,?,?,?,?,?,?)').run(id,userId,kind,sum,'pending',clock(),testMode?1:0,receiptMode,CURRENT_TERMS_VERSION);return {id,userId,kind,amount:sum,testMode,receiptMode};
  });
  const complete=(id,transactionId,{userId,amount,testMode})=>transaction(()=>{
@@ -130,7 +143,7 @@ export function setupBilling(db,{clock=Date.now}={}) {
   if(db.prepare('SELECT 1 FROM billing_orders WHERE transaction_id=?').get(transactionId))throw Error('Платёж уже обработан.');
   db.prepare('UPDATE billing_orders SET status=?,transaction_id=? WHERE id=?').run(testMode?'test_paid':'paid',transactionId,id);
   if(testMode)return {repeated:false,testMode:true};
-  if(!PLANS[o.kind])throw Error('Неизвестный тариф.');
+  if(!Object.hasOwn(PLANS,o.kind))throw Error('Неизвестный тариф.');
   ensure(userId);db.prepare('INSERT INTO billing_plan_queue VALUES (?,?,?,?)').run(o.id,userId,o.kind,clock());stateTransaction(userId)
   const paidAt=clock();db.prepare('INSERT INTO billing_ledger VALUES (?,?,?,?,?,?,?)').run(randomUUID(),userId,paidAt,'plan_purchase',0,o.kind,'payment:'+id);addPayment(paidAt,o.amount);
   return {repeated:false,...stateTransaction(userId)};
@@ -148,5 +161,24 @@ export function setupBilling(db,{clock=Date.now}={}) {
   db.prepare('INSERT INTO billing_ledger VALUES (?,?,?,?,?,?,?)').run(randomUUID(),o.user_id,clock(),'refund_review',0,'Возврат '+amount+' коп.','refund:'+refundTransactionId);
   return {repeated:false,testMode:!!o.test_mode};
  });
- return {state:stateTransaction,debit,adjust,order,complete,getOrder,refund,downloads};
+ return {state:stateTransaction,checkDebit,debit,adjust,order,complete,getOrder,refund,downloads};
+}
+
+// Each limiter is scoped to one process and operation. The map only stores
+// authenticated account IDs and a bounded sliding window of timestamps.
+export function billingRateLimit(limit,period,clock=Date.now){
+ const recent=new Map();
+ let pruneAt=0;
+ return (req,res,next)=>{
+  const time=clock(),cutoff=time-period;
+  if(time>=pruneAt){
+   for(const [id,times] of recent)if(times.at(-1)<=cutoff)recent.delete(id);
+   pruneAt=time+period;
+  }
+  const id=req.user.id,times=(recent.get(id)||[]).filter(t=>t>cutoff);
+  if(times.length>=limit)return res.status(429).set('Retry-After',String(Math.ceil((times[0]-cutoff)/1000))).json({error:'Слишком много запросов. Попробуйте позже.'});
+  times.push(time);
+  recent.set(id,times);
+  next();
+ };
 }

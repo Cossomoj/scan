@@ -1,0 +1,23 @@
+[Unit]
+Description=Kontorka health, backup and security events
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/list-sign-monitor/check.sh
+TimeoutStartSec=45
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kontorka-check
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=96M
+CPUQuota=20%

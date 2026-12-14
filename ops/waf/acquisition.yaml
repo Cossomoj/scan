@@ -1,0 +1,6 @@
+source: appsec
+name: kontorka
+listen_addr: 0.0.0.0:7422
+appsec_configs: [local/kontorka]
+labels:
+  type: appsec

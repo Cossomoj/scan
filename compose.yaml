@@ -1,11 +1,37 @@
+x-runtime: &runtime
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 64
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "3"}
+  cpus: 0.85
+  mem_limit: 768m
+x-health: &health
+  interval: 30s
+  start_period: 12s
+  start_interval: 2s
+  timeout: 5s
+  retries: 3
 services:
   app:
+    <<: *runtime
+    image: ${COMPOSE_PROJECT_NAME}-app
     build: .
-    restart: unless-stopped
+    cpus: 1.15
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
     depends_on:
+      pdf-worker:
+        condition: service_started
       signature-processor:
         condition: service_started
     environment:
+      APP_LISTEN_HOST: kontorka-ingress
+      TRUSTED_PROXY: uniquelocal
+      PDF_WORKER_URL: http://pdf-worker:3002
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}
       SMTP_USER: ${SMTP_USER:-}
@@ -18,38 +44,42 @@ services:
     volumes:
       - sign_data:/app/data
     networks:
-      - internal
-      - conversion
+      internal:
+        gw_priority: 100
+        aliases: [kontorka-ingress]
+      conversion: {}
+      pdf: {}
+      images: {}
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-    mem_limit: 768m
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://kontorka-ingress:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  pdf-worker:
+    <<: *runtime
+    image: ${COMPOSE_PROJECT_NAME}-app
+    pull_policy: never
+    command: ["node", "server/pdfWorker.js"]
+    networks: [pdf]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
   converter:
+    <<: *runtime
     build: ./converter
-    restart: unless-stopped
-    read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,size=384m,mode=1777
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+      - /tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777
     pids_limit: 128
-    mem_limit: 768m
-    cpus: 1.0
-    networks:
-      - conversion
+    networks: [conversion]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
   signature-processor:
+    <<: *runtime
     build: ./signature-processor
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 64
     mem_limit: 384m
-    cpus: 1.0
-    networks:
-      - conversion
+    networks: [images]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).close()"]
   proxy:
     image: caddy:2.10-alpine
     restart: unless-stopped
@@ -76,4 +106,8 @@ volumes:
 networks:
   internal:
   conversion:
+    internal: true
+  pdf:
+    internal: true
+  images:
     internal: true
